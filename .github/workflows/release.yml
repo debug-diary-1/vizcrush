@@ -73,8 +73,11 @@ jobs:
       # (`id-token: write` above) for a short-lived npm token. Each
       # @vizcrush/* package must list this exact publisher on npmjs.com:
       # GitHub Actions, owner debug-diary-1, repo vizcrush, workflow release.yml.
-      # Nothing here can verify that; a package whose entry is missing or does
-      # not permit publishing fails with a 404 on the token exchange.
+      # The preflight job above asks npm to confirm that for each package. npm
+      # expires an entry that goes unused, and a new entry only stays valid if
+      # a publish goes through it within about three days; an expired entry
+      # answers the token exchange with a bare 404. That, not the client, is
+      # what failed the v2.3.0 tag.
       # The `registry-url` above writes a placeholder `_authToken` to .npmrc;
       # npm >= 11.5.1 overrides it once the OIDC exchange succeeds.
       - name: Assert npm can do trusted publishing (>= 11.5.1, OIDC, no token)
@@ -127,9 +130,7 @@ jobs:
             else
               echo "publish $name@$version"
               # pnpm packs (rewriting workspace:^ and catalog: specifiers);
-              # npm uploads. pnpm 12 performs the OIDC token exchange itself
-              # and got a 404 from npm for v2.3.0, so the upload goes through
-              # the npm CLI, the client every earlier OIDC release used.
+              # the npm CLI uploads and does the OIDC token exchange.
               rm -rf "$RUNNER_TEMP/pack"
               pnpm pack --pack-destination "$RUNNER_TEMP/pack"
               npm publish "$RUNNER_TEMP"/pack/*.tgz --access public --provenance
