@@ -6,10 +6,34 @@ permissions:
 on:
   push:
     tags: ["v*"]
+  # Manual runs execute the preflight only; publishing still needs a tag.
+  workflow_dispatch:
 
 jobs:
+  # Asks npm whether it accepts this workflow as a trusted publisher for every
+  # package that needs publishing, without uploading anything. A package whose
+  # entry on npmjs.com is missing or mismatched otherwise fails the release
+  # with a bare 404, possibly after earlier packages have already gone out.
+  preflight:
+    name: Trusted publishing preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: node scripts/release-oidc-preflight.mjs
+
   publish:
     name: Publish to npm
+    needs: preflight
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
