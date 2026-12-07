@@ -2,8 +2,9 @@
  * The MCP failure contract. A tool that cannot honour its preconditions throws
  * a `ToolError`; `registerTool` turns it into an `isError: true` response whose
  * body is `{ error: { code, message, hint? } }`. A successful response with
- * `count: 0` therefore always means "the query ran and matched nothing" — never
- * "the query could not run".
+ * `total_count: 0` therefore always means "the query ran and matched nothing" — never
+ * "the query could not run". Schema failures never reach a handler: the SDK
+ * rejects them first, as `isError` with plain text.
  */
 export type ToolErrorCode =
   | "ERR_EMPTY_INPUT"

@@ -16,7 +16,14 @@ const { x, y } = await lttb(xs, ys, chartWidthPx); // Float64Array in, Float64Ar
 
 ## Ordered x for downsampling
 
-`lttb`, `minMaxLttb`, `m4`, and `ltob` bucket by position and assume `x` never decreases. They do not check: unordered input returns plausible, wrong points. Order the series before the call, keeping each `y` with its `x` (with `@vizcrush/transform`: `sortBy(y, x)` reorders `y` by `x`, then `sortBy(x)` orders `x` itself). `TimeSeriesSession` is the exception and throws a `RangeError`.
+`lttb`, `minMaxLttb`, `m4`, and `ltob` bucket by position and assume `x` never decreases. They do not check: unordered input returns plausible, wrong points. Order the series before the call, keeping each `y` with its `x`. `sortBy` from `@vizcrush/transform` returns a new array, so assign both results, `y` first:
+
+```typescript
+ys = await sortBy(ys, xs); // ys reordered by xs
+xs = await sortBy(xs);
+```
+
+`TimeSeriesSession` is the exception and throws a `RangeError`.
 
 Unordered scatter data is a binning problem: use `bin2d` or a spatial index from `@vizcrush/spatial`.
 
@@ -35,7 +42,7 @@ Leave the backend on its default. The selector picks `wasm` or `js` from input s
 
 ## Workers
 
-Call kernels directly from the thread that holds the data. For a large series explored while it streams, use the shipped worker pair, `TimeSeriesWorkerClient` and `installTimeSeriesWorkerHost`, and load with `{ transfer: true }` so the buffers move instead of being structured-cloned. A hand-rolled `postMessage` wrapper around a kernel clones both columns on every call. `docs/user-guide/streaming-viewport.md` has the setup.
+Call kernels directly from the thread that holds the data. For a large series explored while it streams, use the shipped worker pair, `TimeSeriesWorkerClient` and `installTimeSeriesWorkerHost`, and load with `{ transfer: true }` so the buffers move instead of being structured-cloned. Transfer needs each column to own its whole `ArrayBuffer`; a subarray or two columns sharing one buffer is rejected. A hand-rolled `postMessage` wrapper around a kernel clones both columns on every call. `docs/user-guide/streaming-viewport.md` has the setup.
 
 ## Stale sources
 
@@ -43,4 +50,4 @@ Call kernels directly from the thread that holds the data. For a large series ex
 
 ## MCP server
 
-`docs/user-guide/mcp.md` lists the tools, the `core` toolset, and the error codes. A result with `count: 0` matched nothing; a failed call is an `isError` result carrying a code.
+`docs/user-guide/mcp.md` lists the tools, the `core` toolset, and the error codes. A result with `total_count: 0` matched nothing; a failed call is an `isError` result carrying a code.

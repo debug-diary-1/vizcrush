@@ -96,6 +96,15 @@ describe("MCP failure contract", () => {
     expect(mismatched.isError).toBe(true);
     expect(body(mismatched).error.code).toBe("ERR_LENGTH_MISMATCH");
 
+    // Schema failures are rejected by the SDK before the handler: still
+    // isError, but plain text rather than the coded JSON body.
+    const invalid = await client.callTool({
+      name: "vizcrush_lttb",
+      arguments: { x: [0, 1], y: [0, 1], target_points: 1 },
+    });
+    expect(invalid.isError).toBe(true);
+    expect(() => body(invalid)).toThrow();
+
     await close();
   });
 

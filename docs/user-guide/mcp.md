@@ -84,7 +84,9 @@ A tool that cannot run returns an MCP error result (`isError: true`) whose text 
 { "error": { "code": "ERR_UNSORTED_X", "message": "x decreases at index 2 (2 → 1).", "hint": "…" } }
 ```
 
-A successful result with `count: 0` therefore means the query ran and matched nothing.
+A successful result with `total_count: 0` therefore means the query ran and matched nothing (`count` is the size of the current page).
+
+Arguments that fail a tool's schema, such as `target_points: 1`, are rejected by the MCP SDK before the tool runs. Those also arrive as `isError`, but with a plain-text message instead of this JSON body.
 
 | Code                                                                                                          | Meaning                                                                           |
 | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
