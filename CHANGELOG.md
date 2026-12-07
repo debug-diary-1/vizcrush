@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## MCP failure contract (2026-12-07)
 
 ### `@vizcrush/mcp-server` v2.0.0
 
