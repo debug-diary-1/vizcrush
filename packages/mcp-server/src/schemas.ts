@@ -2,7 +2,7 @@ import "zod/compile";
 import { z } from "zod";
 
 export const DownsampleInput = z.object({
-  x: z.array(z.number()).describe("X values (timestamps). Must be strictly increasing."),
+  x: z.array(z.number()).describe("X values (timestamps). Must be non-decreasing."),
   y: z.array(z.number()).describe("Y values (metrics). Same length as x."),
   target_points: z.int().min(2).describe("Desired output count"),
   backend: z
@@ -16,8 +16,10 @@ export const DownsampleInput = z.object({
 });
 
 export const AutoDownsampleInput = z.object({
-  x: z.array(z.number()).describe("X values"),
-  y: z.array(z.number()).describe("Y values"),
+  x: z
+    .array(z.number())
+    .describe("X values. Must be non-decreasing unless data_hint is 'scatter'."),
+  y: z.array(z.number()).describe("Y values. Same length as x."),
   target_points: z.int().min(2).describe("Desired output count"),
   data_hint: z
     .enum(["time_series", "scatter", "financial", "sensor"])

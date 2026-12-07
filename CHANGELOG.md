@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### `@vizcrush/mcp-server` v2.0.0
+
+- **Breaking: error shape.** A tool that cannot run now returns an MCP error result (`isError: true`) with `{ error: { code, message, hint? } }`. Missing indexes, unreadable files, and missing columns previously came back as a successful result containing `{ error: "…" }`.
+- Downsampling tools reject decreasing `x` with `ERR_UNSORTED_X` instead of returning wrong buckets; `vizcrush_auto_downsample` still accepts unordered `x` with `data_hint: "scatter"`. Tools that take paired coordinate arrays reject empty input and length mismatches.
+- Stored indexes are bounded by approximate bytes (`VIZCRUSH_MAX_INDEX_BYTES`, default 256 MiB per dimension) as well as count, with an optional idle TTL (`VIZCRUSH_INDEX_TTL_MS`). Build results report `approx_bytes` and `evicted_index_ids`. The registry no longer retains the raw input arrays alongside each index.
+- Adds `--toolset core` / `VIZCRUSH_MCP_TOOLSET=core` / `createServer({ toolset })` to register 11 intent-level tools. The default remains all 24.
+- The `vizcrush_optimize_chart` and `vizcrush_migration_guide` prompts no longer ask for a speedup estimate or point at `vizcrush_benchmark`, which times only the JS cores.
+
 ## Caret ranges and backend contracts (2026-11-26)
 
 Every package republishes in this release. Tarballs already on npm keep their exact sibling pins, so the range fix only reaches consumers through new versions.

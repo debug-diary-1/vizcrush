@@ -47,6 +47,8 @@ import {
   handleShapeSimilarity,
 } from "./tools/ai.js";
 import { SpatialIndexRegistry } from "./tools/spatial-index-registry.js";
+import { toToolErrorPayload } from "./tools/errors.js";
+import { configuredToolset, inToolset, type Toolset } from "./tools/toolsets.js";
 
 /**
  * Declarative description of one MCP tool. `registerTool` is the one place
@@ -61,11 +63,25 @@ interface ToolDescriptor {
   handler: (input: any) => unknown | Promise<unknown>;
 }
 
-/** The one seam every tool crosses: schema + handler in, MCP content out. */
+/**
+ * The one seam every tool crosses: schema + handler in, MCP content out. A
+ * handler that throws becomes an `isError` response carrying
+ * `{ error: { code, message, hint? } }`, so a caller can tell a failed call
+ * from a successful one that matched nothing.
+ */
 function registerTool(server: McpServer, tool: ToolDescriptor): void {
-  server.tool(tool.name, tool.description, tool.schema, async (input) => ({
-    content: [{ type: "text", text: JSON.stringify(await tool.handler(input), null, 2) }],
-  }));
+  server.tool(tool.name, tool.description, tool.schema, async (input) => {
+    try {
+      return {
+        content: [{ type: "text", text: JSON.stringify(await tool.handler(input), null, 2) }],
+      };
+    } catch (error) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify(toToolErrorPayload(error), null, 2) }],
+      };
+    }
+  });
 }
 
 function createTools(registry: SpatialIndexRegistry): ToolDescriptor[] {
@@ -74,21 +90,24 @@ function createTools(registry: SpatialIndexRegistry): ToolDescriptor[] {
     {
       name: "vizcrush_lttb",
       description:
-        "Downsample time-series data using Largest-Triangle-Three-Buckets. Preserves visual shape.",
+        "Downsample time-series data using Largest-Triangle-Three-Buckets. Preserves visual shape. " +
+        "x must be non-decreasing (ERR_UNSORTED_X otherwise).",
       schema: DownsampleInput.shape,
       handler: handleLttb,
     },
     {
       name: "vizcrush_minmax_lttb",
       description:
-        "MinMax pre-selection + LTTB downsampling. Better for spiky data (financial, IoT).",
+        "MinMax pre-selection + LTTB downsampling. Better for spiky data (financial, IoT). " +
+        "x must be non-decreasing (ERR_UNSORTED_X otherwise).",
       schema: DownsampleInput.shape,
       handler: handleMinMaxLttb,
     },
     {
       name: "vizcrush_auto_downsample",
       description:
-        "Intelligently selects the best downsampling algorithm based on data characteristics.",
+        "Downsample with the algorithm chosen from data_hint: LTTB (time_series, default), " +
+        "MinMax-LTTB (financial, sensor), M4 (scatter). x must be non-decreasing unless the hint is scatter.",
       schema: AutoDownsampleInput.shape,
       handler: handleAutoDownsample,
     },
@@ -116,7 +135,9 @@ function createTools(registry: SpatialIndexRegistry): ToolDescriptor[] {
     },
     {
       name: "vizcrush_query_range",
-      description: "Find all points within a bounding box using a previously built spatial index.",
+      description:
+        "Find all points within a bounding box using a previously built spatial index. " +
+        "count 0 means no points matched; a missing index is an ERR_INDEX_NOT_FOUND error.",
       schema: QueryRangeInput.shape,
       handler: (input) => handleQueryRange(registry, input),
     },
@@ -177,13 +198,16 @@ function createTools(registry: SpatialIndexRegistry): ToolDescriptor[] {
     // ── Utility Tools ──
     {
       name: "vizcrush_capabilities",
-      description: "Report environment GPU/WASM capabilities.",
+      description:
+        "Report the WASM/WebGPU capabilities of the MCP server's own runtime, not of the user's browser.",
       schema: {},
       handler: () => handleCapabilities(),
     },
     {
       name: "vizcrush_benchmark",
-      description: "Quick benchmark comparing backends on the current hardware.",
+      description:
+        "Time the pure-JS cores in the MCP server's Node runtime. Does not compare backends and " +
+        "does not predict browser performance.",
       schema: BenchmarkInput.shape,
       handler: handleBenchmark,
     },
@@ -258,7 +282,13 @@ export const TOOLS: ToolDescriptor[] = createTools(new SpatialIndexRegistry());
  */
 const PACKAGE_VERSION: string = createRequire(import.meta.url)("../package.json").version;
 
-export function createServer(): McpServer {
+export interface CreateServerOptions {
+  /** Which tools to register. Defaults to `VIZCRUSH_MCP_TOOLSET`, else `full`. */
+  toolset?: Toolset;
+}
+
+export function createServer(options: CreateServerOptions = {}): McpServer {
+  const toolset = options.toolset ?? configuredToolset();
   const registry = new SpatialIndexRegistry();
   const server = new McpServer({
     name: "vizcrush",
@@ -266,7 +296,7 @@ export function createServer(): McpServer {
   });
 
   for (const tool of createTools(registry)) {
-    registerTool(server, tool);
+    if (inToolset(tool.name, toolset)) registerTool(server, tool);
   }
 
   // ── MCP Resources (v1.0) — expose spatial indexes ──
@@ -281,6 +311,7 @@ export function createServer(): McpServer {
           text: JSON.stringify(
             {
               description: "All spatial indexes currently held in memory by vizcrush MCP server.",
+              usage: registry.usage2d(),
               indexes,
             },
             null,
@@ -323,11 +354,12 @@ export function createServer(): McpServer {
             text: `I have a dataset with ${data_size} data points that needs to be rendered in a chart ${chart_width}px wide.
 
 Please analyze and recommend:
-1. Call vizcrush_capabilities to check available backends
-2. Call vizcrush_auto_downsample with target_points=${chart_width} to find the best algorithm
-3. If the data is scatter (not time-series), also call vizcrush_bin2d for a density heatmap
-4. Call vizcrush_stats to profile the data
-5. Summarize: which algorithm, expected speedup, backend used, and whether a heatmap is better than points`,
+1. Call vizcrush_stats to profile the data
+2. If x is ordered (a time series), call vizcrush_auto_downsample with target_points=${chart_width}; pass data_hint "financial" or "sensor" when the series is spiky
+3. If the data is unordered scatter, call vizcrush_bin2d for a density heatmap instead
+4. Summarize: which algorithm, the point reduction achieved, and whether a heatmap is better than points
+
+Do not quote a speedup. WASM versus JS speed depends on the browser engine (roughly 1.1x in Chromium 149+, near parity or slower in Firefox and Safari), so it has to be measured in the target browser. WebGPU is an opt-in on bin2d only and is slower end to end than WASM; do not recommend it.`,
           },
         },
       ],
@@ -374,9 +406,11 @@ Please profile it by:
 Please help me migrate to vizcrush:
 1. Identify which vizcrush functions replace the current code
 2. Show the before/after code changes
-3. Call vizcrush_benchmark to estimate the speedup
+3. Pass Float64Array columns (x and y), not arrays of point objects, and keep x non-decreasing for the downsamplers
 4. Note any API differences or gotchas
-5. Show how to add progressive fallback (WASM → JS) if needed`,
+5. Leave backend selection on its default: vizcrush falls back from WASM to JS by itself
+
+Do not promise a speedup figure. WASM versus JS speed depends on the browser engine and must be measured in the target browser; vizcrush_benchmark only times the JS cores in this server's Node runtime. Do not select the WebGPU bin2d path: it is opt-in and slower end to end than WASM.`,
           },
         },
       ],

@@ -68,11 +68,42 @@ vizcrush ships with **24 MCP tools** covering downsampling, binning, spatial ind
 
 All tools have Zod-validated schemas (in `packages/mcp-server/src/schemas.ts`) so the agent gets exact type information for every parameter.
 
+### Toolsets
+
+Every tool is registered by default. Pass `--toolset core` (or set `VIZCRUSH_MCP_TOOLSET=core`) to register 11 intent-level tools instead, for agents that choose badly between near-duplicate primitives:
+
+`vizcrush_inspect_file`, `vizcrush_load_file`, `vizcrush_summarize`, `vizcrush_stats`, `vizcrush_ai_auto_optimize`, `vizcrush_auto_downsample`, `vizcrush_bin2d`, `vizcrush_build_index`, `vizcrush_query_range`, `vizcrush_delete_index`, `vizcrush_capabilities`.
+
+`core` keeps `vizcrush_auto_downsample` and drops the individual downsamplers it chooses between, along with the 3D, transform, benchmark, and query-parsing tools. Programmatic servers take the same choice as `createServer({ toolset: "core" })`.
+
+### Errors
+
+A tool that cannot run returns an MCP error result (`isError: true`) whose text is JSON:
+
+```json
+{ "error": { "code": "ERR_UNSORTED_X", "message": "x decreases at index 2 (2 → 1).", "hint": "…" } }
+```
+
+A successful result with `count: 0` therefore means the query ran and matched nothing.
+
+| Code                                                                                                          | Meaning                                                                           |
+| ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `ERR_EMPTY_INPUT`                                                                                             | A coordinate array is empty                                                       |
+| `ERR_LENGTH_MISMATCH`                                                                                         | Paired coordinate arrays differ in length                                         |
+| `ERR_UNSORTED_X`                                                                                              | A downsampler received decreasing `x`; repeated values are allowed                |
+| `ERR_INDEX_NOT_FOUND`                                                                                         | The index was never built, was deleted, or was evicted; rebuild it                |
+| `ERR_INDEX_TOO_LARGE`                                                                                         | One index exceeds the whole byte budget                                           |
+| `ERR_FILE_NOT_FOUND`, `ERR_FILE_ACCESS_DENIED`, `ERR_FILE_TOO_LARGE`, `ERR_FILE_UNREADABLE`, `ERR_FILE_EMPTY` | The file tools refused or could not read the path                                 |
+| `ERR_COLUMN_NOT_FOUND`                                                                                        | `x_column` or `y_column` is not a header; the message lists the available columns |
+| `ERR_INTERNAL`                                                                                                | Anything unexpected                                                               |
+
+`vizcrush_auto_downsample` accepts unordered `x` only with `data_hint: "scatter"`.
+
 ### File and index limits
 
 File tools resolve symlinks before applying `VIZCRUSH_ALLOWED_DIRS`; a symlink inside an allowed directory cannot expose a target outside it. Files default to a 10 MiB limit (`VIZCRUSH_MAX_FILE_SIZE`), and `vizcrush_load_file` returns at most 100,000 rows unless `max_rows` is set to a smaller or larger value (maximum 1,000,000).
 
-Spatial range tools return at most 10,000 indices per call and accept `offset`/`limit` for pagination. The server retains at most 16 indexes per dimension by default, evicts the least recently used index when full, and exposes `vizcrush_delete_index` for explicit cleanup. Set `VIZCRUSH_MAX_STORED_INDEXES` to a positive integer to change the retention cap.
+Spatial range tools return at most 10,000 indices per call and accept `offset`/`limit` for pagination. The server retains at most 16 indexes and about 256 MiB of index data per dimension by default, evicts least recently used indexes when either bound is reached, and exposes `vizcrush_delete_index` for explicit cleanup. Build results report `approx_bytes` and `evicted_index_ids`. Set `VIZCRUSH_MAX_STORED_INDEXES` or `VIZCRUSH_MAX_INDEX_BYTES` to a positive integer to change the bounds, and `VIZCRUSH_INDEX_TTL_MS` to also drop indexes left idle that long (off by default). Byte figures are estimates from point counts, not measurements.
 
 ## Transports
 

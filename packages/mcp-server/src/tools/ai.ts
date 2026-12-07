@@ -14,6 +14,7 @@ import type {
   ParseQueryInputType,
   ShapeSimilarityInputType,
 } from "../schemas.js";
+import { assertPairedColumns } from "./errors.js";
 
 export function handleSummarize(input: SummarizeInputType) {
   const y = new Float64Array(input.data);
@@ -52,6 +53,7 @@ export function handleDetectAnomalies(input: DetectAnomaliesInputType) {
 }
 
 export function handleAutoOptimize(input: AutoOptimizeInputType) {
+  assertPairedColumns({ x: input.x, y: input.y });
   const x = new Float64Array(input.x);
   const y = new Float64Array(input.y);
   const start = performance.now();

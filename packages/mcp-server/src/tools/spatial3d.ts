@@ -8,7 +8,8 @@
 import { bin3dCore } from "@vizcrush/bin3d";
 import { buildOctreeSync, queryRange3d, frustumCullSync } from "@vizcrush/spatial3d";
 import { paginateIndices } from "./bounded-index-store.js";
-import type { SpatialIndexRegistry } from "./spatial-index-registry.js";
+import { assertPairedColumns } from "./errors.js";
+import { indexNotFound, type SpatialIndexRegistry } from "./spatial-index-registry.js";
 
 export function handleBuildIndex3d(
   registry: SpatialIndexRegistry,
@@ -19,12 +20,13 @@ export function handleBuildIndex3d(
     index_id?: string;
   },
 ) {
-  const start = performance.now();
   const { x, y, z } = input;
+  assertPairedColumns({ x, y, z });
+  const start = performance.now();
   const id = input.index_id ?? registry.nextId("3d");
 
   const handle = buildOctreeSync(new Float64Array(x), new Float64Array(y), new Float64Array(z));
-  registry.set3d(id, { x, y, z, handle });
+  const stored = registry.set3d(id, { handle });
 
   const b = handle.bounds;
   return {
@@ -38,6 +40,8 @@ export function handleBuildIndex3d(
       z_min: b.zMin,
       z_max: b.zMax,
     },
+    approx_bytes: stored.bytes,
+    evicted_index_ids: stored.evicted,
     elapsed_ms: Math.round((performance.now() - start) * 100) / 100,
   };
 }
@@ -57,7 +61,7 @@ export function handleQueryRange3d(
   },
 ) {
   const entry = registry.get3d(input.index_id);
-  if (!entry) return { error: `3D index '${input.index_id}' not found` };
+  if (!entry) throw indexNotFound(input.index_id, "3d");
 
   const start = performance.now();
   const page = paginateIndices(
@@ -87,8 +91,9 @@ export function handleBin3d(input: {
   y_bins: number;
   z_bins: number;
 }) {
-  const start = performance.now();
   const { x, y, z, x_bins, y_bins, z_bins } = input;
+  assertPairedColumns({ x, y, z });
+  const start = performance.now();
 
   // Calls the shared bin3d core — the same implementation the package's async
   // shell dispatches to, so MCP and direct package use cannot drift.
@@ -114,8 +119,9 @@ export function handleFrustumCull(input: {
   z: number[];
   mvp_matrix: number[];
 }) {
-  const start = performance.now();
   const { x, y, z, mvp_matrix } = input;
+  assertPairedColumns({ x, y, z });
+  const start = performance.now();
 
   // Calls the shared frustum cull core — the same implementation the package's
   // async shell dispatches to.

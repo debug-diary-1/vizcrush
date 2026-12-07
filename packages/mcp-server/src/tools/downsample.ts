@@ -1,8 +1,15 @@
 import { lttbCore, minMaxLttbCore, m4Core, downsampleKernels } from "@vizcrush/downsample";
 import type { DownsampleInputType, AutoDownsampleInputType } from "../schemas.js";
+import { assertNonDecreasingX, assertPairedColumns } from "./errors.js";
 import { timedKernelExecution } from "./kernel-execution.js";
 
+function assertOrderedSeries(x: number[], y: number[]): void {
+  assertPairedColumns({ x, y });
+  assertNonDecreasingX(x);
+}
+
 export async function handleLttb(input: DownsampleInputType) {
+  assertOrderedSeries(input.x, input.y);
   const x = new Float64Array(input.x);
   const y = new Float64Array(input.y);
   // Dispatches through the real kernel (WASM above the size threshold, JS
@@ -27,6 +34,7 @@ export async function handleLttb(input: DownsampleInputType) {
 }
 
 export async function handleMinMaxLttb(input: DownsampleInputType) {
+  assertOrderedSeries(input.x, input.y);
   const x = new Float64Array(input.x);
   const y = new Float64Array(input.y);
   const { result, backend_used, reason, elapsed_ms } = await timedKernelExecution(() =>
@@ -69,6 +77,10 @@ export function handleAutoDownsample(input: AutoDownsampleInputType) {
       algorithm = "lttb";
       core = lttbCore;
   }
+
+  // A scatter hint is the one case where unordered x is expected.
+  if (hint === "scatter") assertPairedColumns({ x: input.x, y: input.y });
+  else assertOrderedSeries(input.x, input.y);
 
   const x = new Float64Array(input.x);
   const y = new Float64Array(input.y);
