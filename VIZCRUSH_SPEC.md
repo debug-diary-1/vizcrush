@@ -84,13 +84,20 @@ Frontend engineers building data-heavy dashboards — fintech trading views, IoT
 ### 4.1 Design Principles
 
 - **Zero rendering opinions:** vizcrush never touches the DOM, canvas, or any rendering surface. Data in, data out.
-- **Dual compute paths:** Every algorithm has both a WASM+SIMD path (for CPU-bound transforms) and a WebGPU compute shader path (for parallel workloads). The library auto-selects the faster path based on data size and hardware.
+- **Dual compute paths:** Every algorithm has both a WASM+SIMD path (for CPU-bound transforms) and a WebGPU compute shader path (for parallel workloads). The library auto-selects the faster path based on data size and hardware. _(Retracted: only `bin2d` has a WebGPU path, it is opt-in and never auto-selected — ADR 0004.)_
 - **Zero-copy where possible:** Uses SharedArrayBuffer and typed arrays to minimize data movement between JS, WASM, and GPU.
 - **Progressive enhancement:** Works with just WASM if WebGPU is unavailable. Falls back to scalar WASM if SIMD is unsupported. Always functional, never broken.
 - **Tiny footprint:** Core module under 15KB gzipped. Tree-shakeable. No runtime dependencies.
 - **AI-native:** Ships with an MCP server so AI agents can invoke compute primitives directly.
 
 ### 4.2 Compute Path Selection
+
+> **Retracted — do not implement or cite.** The shipped selector chooses only
+> between `wasm` and `js`, by input size and WASM availability. WebGPU is never
+> auto-selected at any point count, and end to end it is slower than WASM for
+> `bin2d` (ADR 0004). There is one WASM binary, not separate SIMD and scalar
+> paths (ADR 0002), and WASM versus JS speed depends on the engine (ADR 0003).
+> Current behavior: `docs/user-guide/backends.md`.
 
 The library automatically selects the optimal compute backend:
 
@@ -104,6 +111,10 @@ The library automatically selects the optimal compute backend:
 > Thresholds are configurable. Users can force a specific backend via options.
 
 ### 4.3 Module Architecture
+
+> **Retracted compute-path column.** No package is "WebGPU primary" and no
+> package has a measured SIMD advantage; every package runs `wasm` or `js`
+> (ADR 0002–0004).
 
 | Module                 | Description                                                | Compute Path         |
 | ---------------------- | ---------------------------------------------------------- | -------------------- |

@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
 import type { FileInputType } from "../schemas.js";
+import { ToolError } from "./errors.js";
 
 const BLOCKED_PATTERNS = [
   /\/\.ssh\//i,
@@ -39,8 +40,10 @@ function validateFilePath(filePath: string): string {
   try {
     realPath = realpathSync(resolved);
   } catch (error: any) {
-    if (error.code === "ENOENT") throw new Error(`File not found: '${filePath}'`);
-    throw new Error(`Cannot access file: '${filePath}'`);
+    if (error.code === "ENOENT") {
+      throw new ToolError("ERR_FILE_NOT_FOUND", `File not found: '${filePath}'`);
+    }
+    throw new ToolError("ERR_FILE_UNREADABLE", `Cannot access file: '${filePath}'`);
   }
 
   // Check against allowed base directories
@@ -49,13 +52,17 @@ function validateFilePath(filePath: string): string {
     .map((directory) => directory.trim())
     .filter(Boolean);
   if (configuredAllowedDirs.length === 0) {
-    throw new Error("VIZCRUSH_ALLOWED_DIRS does not contain a directory.");
+    throw new ToolError(
+      "ERR_FILE_ACCESS_DENIED",
+      "VIZCRUSH_ALLOWED_DIRS does not contain a directory.",
+    );
   }
   const allowedDirs = configuredAllowedDirs.map((directory) => {
     try {
       return realpathSync(resolve(directory));
     } catch {
-      throw new Error(
+      throw new ToolError(
+        "ERR_FILE_ACCESS_DENIED",
         `Configured allowed directory cannot be resolved: '${directory}'. ` +
           "Check VIZCRUSH_ALLOWED_DIRS.",
       );
@@ -68,7 +75,8 @@ function validateFilePath(filePath: string): string {
   });
 
   if (!isAllowed) {
-    throw new Error(
+    throw new ToolError(
+      "ERR_FILE_ACCESS_DENIED",
       `Access denied: '${filePath}' is outside allowed directories. ` +
         `Set VIZCRUSH_ALLOWED_DIRS to configure allowed paths.`,
     );
@@ -78,7 +86,10 @@ function validateFilePath(filePath: string): string {
   const portableRealPath = realPath.replaceAll("\\", "/");
   for (const pattern of BLOCKED_PATTERNS) {
     if (pattern.test(portableRealPath)) {
-      throw new Error(`Access denied: '${filePath}' matches a blocked pattern.`);
+      throw new ToolError(
+        "ERR_FILE_ACCESS_DENIED",
+        `Access denied: '${filePath}' matches a blocked pattern.`,
+      );
     }
   }
 
@@ -86,21 +97,36 @@ function validateFilePath(filePath: string): string {
   try {
     const stat = statSync(realPath);
     if (!stat.isFile()) {
-      throw new Error(`Access denied: '${filePath}' is not a regular file.`);
+      throw new ToolError(
+        "ERR_FILE_ACCESS_DENIED",
+        `Access denied: '${filePath}' is not a regular file.`,
+      );
     }
     if (stat.size > MAX_FILE_SIZE) {
-      throw new Error(
+      throw new ToolError(
+        "ERR_FILE_TOO_LARGE",
         `File too large: ${(stat.size / 1048576).toFixed(1)}MB exceeds ` +
           `${(MAX_FILE_SIZE / 1048576).toFixed(0)}MB limit. Set VIZCRUSH_MAX_FILE_SIZE to adjust.`,
       );
     }
   } catch (e: any) {
-    if (e.code === "ENOENT") throw new Error(`File not found: '${filePath}'`);
-    if (e.message?.includes("Access denied") || e.message?.includes("File too large")) throw e;
-    throw new Error(`Cannot access file: '${filePath}'`);
+    if (e instanceof ToolError) throw e;
+    if (e.code === "ENOENT") {
+      throw new ToolError("ERR_FILE_NOT_FOUND", `File not found: '${filePath}'`);
+    }
+    throw new ToolError("ERR_FILE_UNREADABLE", `Cannot access file: '${filePath}'`);
   }
 
   return realPath;
+}
+
+function readValidatedFile(filePath: string): string {
+  const safePath = validateFilePath(filePath);
+  try {
+    return readFileSync(safePath, "utf-8");
+  } catch {
+    throw new ToolError("ERR_FILE_UNREADABLE", `Cannot read file: '${filePath}'`);
+  }
 }
 
 /**
@@ -111,18 +137,10 @@ export function handleFileLoad(input: Omit<FileInputType, "max_rows"> & { max_ro
   const start = performance.now();
   const maxRows = input.max_rows ?? 100_000;
 
-  let content: string;
-  try {
-    const safePath = validateFilePath(input.file_path);
-    content = readFileSync(safePath, "utf-8");
-  } catch (e) {
-    return { error: `Failed to read file: ${(e as Error).message}` };
-  }
+  const content = readValidatedFile(input.file_path);
 
   const lines = content.split("\n").filter((l) => l.trim().length > 0);
-  if (lines.length === 0) {
-    return { error: "File is empty" };
-  }
+  if (lines.length === 0) throw new ToolError("ERR_FILE_EMPTY", "File is empty");
 
   const delimiter = input.delimiter;
   const headers = lines[0].split(delimiter).map((h) => h.trim());
@@ -135,14 +153,16 @@ export function handleFileLoad(input: Omit<FileInputType, "max_rows"> & { max_ro
   const yIdx = headers.indexOf(yCol);
 
   if (xIdx === -1) {
-    return {
-      error: `Column '${xCol}' not found. Available: ${headers.join(", ")}`,
-    };
+    throw new ToolError(
+      "ERR_COLUMN_NOT_FOUND",
+      `Column '${xCol}' not found. Available: ${headers.join(", ")}`,
+    );
   }
   if (yIdx === -1) {
-    return {
-      error: `Column '${yCol}' not found. Available: ${headers.join(", ")}`,
-    };
+    throw new ToolError(
+      "ERR_COLUMN_NOT_FOUND",
+      `Column '${yCol}' not found. Available: ${headers.join(", ")}`,
+    );
   }
 
   const x: number[] = [];
@@ -186,16 +206,10 @@ export function handleFileLoad(input: Omit<FileInputType, "max_rows"> & { max_ro
  * Detect file format and provide column info without loading all data.
  */
 export function handleFileInspect(input: { file_path: string; delimiter?: string }) {
-  let content: string;
-  try {
-    const safePath = validateFilePath(input.file_path);
-    content = readFileSync(safePath, "utf-8");
-  } catch (e) {
-    return { error: `Failed to read file: ${(e as Error).message}` };
-  }
+  const content = readValidatedFile(input.file_path);
 
   const lines = content.split("\n").filter((l) => l.trim().length > 0);
-  if (lines.length === 0) return { error: "File is empty" };
+  if (lines.length === 0) throw new ToolError("ERR_FILE_EMPTY", "File is empty");
 
   const delim = input.delimiter ?? ",";
   const headers = lines[0].split(delim).map((h) => h.trim());

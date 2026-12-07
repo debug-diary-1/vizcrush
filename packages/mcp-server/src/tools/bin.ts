@@ -1,4 +1,5 @@
 import { bin1dCore, bin2dCore } from "@vizcrush/bin";
+import { assertPairedColumns } from "./errors.js";
 import type { HistogramInputType, Bin2dInputType } from "../schemas.js";
 
 export function handleHistogram(input: HistogramInputType) {
@@ -18,6 +19,7 @@ export function handleHistogram(input: HistogramInputType) {
 
 export function handleBin2d(input: Bin2dInputType) {
   const { x, y, x_bins, y_bins } = input;
+  assertPairedColumns({ x, y });
   const start = performance.now();
 
   const xMin = input.x_range ? input.x_range[0] : NaN;

@@ -57,7 +57,111 @@ describe("MCP tool registry wiring", () => {
   });
 });
 
+describe("MCP failure contract", () => {
+  async function connect(options?: Parameters<typeof createServer>[0]) {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const server = createServer(options);
+    const client = new Client({ name: "test-client", version: "0.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    return {
+      client,
+      close: async () => {
+        await client.close();
+        await server.close();
+      },
+    };
+  }
+
+  function body(result: unknown) {
+    return JSON.parse((result as { content: Array<{ text: string }> }).content[0].text);
+  }
+
+  test("a precondition failure is an isError response with a stable code", async () => {
+    const { client, close } = await connect();
+
+    const unsorted = await client.callTool({
+      name: "vizcrush_lttb",
+      arguments: { x: [0, 2, 1, 3], y: [0, 1, 2, 3], target_points: 2 },
+    });
+    expect(unsorted.isError).toBe(true);
+    expect(body(unsorted).error).toMatchObject({
+      code: "ERR_UNSORTED_X",
+      hint: expect.any(String),
+    });
+
+    const mismatched = await client.callTool({
+      name: "vizcrush_bin2d",
+      arguments: { x: [0, 1, 2], y: [0, 1] },
+    });
+    expect(mismatched.isError).toBe(true);
+    expect(body(mismatched).error.code).toBe("ERR_LENGTH_MISMATCH");
+
+    // Schema failures are rejected by the SDK before the handler: still
+    // isError, but plain text rather than the coded JSON body.
+    const invalid = await client.callTool({
+      name: "vizcrush_lttb",
+      arguments: { x: [0, 1], y: [0, 1], target_points: 1 },
+    });
+    expect(invalid.isError).toBe(true);
+    expect(() => body(invalid)).toThrow();
+
+    await close();
+  });
+
+  test("an empty spatial match succeeds; a missing index fails", async () => {
+    const { client, close } = await connect();
+    await client.callTool({
+      name: "vizcrush_build_index",
+      arguments: { x: [0, 1], y: [0, 1], index_id: "pts" },
+    });
+    const box = { x_min: 50, x_max: 60, y_min: 50, y_max: 60 };
+
+    const empty = await client.callTool({
+      name: "vizcrush_query_range",
+      arguments: { index_id: "pts", ...box },
+    });
+    expect(empty.isError).toBeFalsy();
+    expect(body(empty)).toMatchObject({ count: 0, total_count: 0 });
+
+    const missing = await client.callTool({
+      name: "vizcrush_query_range",
+      arguments: { index_id: "gone", ...box },
+    });
+    expect(missing.isError).toBe(true);
+    expect(body(missing).error.code).toBe("ERR_INDEX_NOT_FOUND");
+
+    await close();
+  });
+
+  test("the core toolset registers a subset of the full table", async () => {
+    const { client, close } = await connect({ toolset: "core" });
+    const names = (await client.listTools()).tools.map((tool) => tool.name);
+
+    expect(names).toHaveLength(11);
+    expect(names).toContain("vizcrush_auto_downsample");
+    expect(names).not.toContain("vizcrush_lttb");
+    for (const name of names) expect(TOOLS.map((tool) => tool.name)).toContain(name);
+
+    await close();
+  });
+});
+
 describe("MCP downsample tools", () => {
+  test("downsamplers reject unsorted x but auto_downsample accepts it for scatter", () => {
+    const x = [3, 1, 2, 0];
+    const y = [0, 1, 2, 3];
+
+    expect(() => handleAutoDownsample({ x, y, target_points: 2 })).toThrow(
+      expect.objectContaining({ code: "ERR_UNSORTED_X" }),
+    );
+    expect(() =>
+      handleAutoDownsample({ x, y, target_points: 2, data_hint: "scatter" }),
+    ).not.toThrow();
+    expect(() => handleAutoDownsample({ x: [], y: [], target_points: 2 })).toThrow(
+      expect.objectContaining({ code: "ERR_EMPTY_INPUT" }),
+    );
+  });
+
   const x = Array.from({ length: 100 }, (_, i) => i);
   const y = Array.from({ length: 100 }, (_, i) => Math.sin(i * 0.1));
 
@@ -259,7 +363,6 @@ describe("MCP spatial tools", () => {
       y_min: 10,
       y_max: 20,
     });
-    if ("error" in queryResult) throw new Error(queryResult.error);
     expect(queryResult.count).toBeGreaterThan(0);
     for (const idx of queryResult.indices) {
       expect(x[idx]).toBeGreaterThanOrEqual(10);
@@ -267,15 +370,32 @@ describe("MCP spatial tools", () => {
     }
   });
 
-  test("query_range with invalid index returns error", () => {
-    const result = handleQueryRange(registry, {
-      index_id: "nonexistent",
-      x_min: 0,
-      x_max: 1,
-      y_min: 0,
-      y_max: 1,
-    });
-    expect(result).toHaveProperty("error");
+  test("query_range with an unknown index throws ERR_INDEX_NOT_FOUND", () => {
+    expect(() =>
+      handleQueryRange(registry, {
+        index_id: "nonexistent",
+        x_min: 0,
+        x_max: 1,
+        y_min: 0,
+        y_max: 1,
+      }),
+    ).toThrow(expect.objectContaining({ code: "ERR_INDEX_NOT_FOUND" }));
+  });
+
+  test("build_index rejects coordinate arrays of different lengths", () => {
+    expect(() => handleBuildIndex(registry, { x: [0, 1, 2], y: [0, 1] })).toThrow(
+      expect.objectContaining({ code: "ERR_LENGTH_MISMATCH" }),
+    );
+  });
+
+  test("build_index reports its approximate size and what it evicted", () => {
+    const small = new SpatialIndexRegistry(1);
+    const first = handleBuildIndex(small, { x: [0, 1], y: [0, 1] });
+    const second = handleBuildIndex(small, { x: [2, 3], y: [2, 3] });
+
+    expect(first.approx_bytes).toBeGreaterThan(0);
+    expect(first.evicted_index_ids).toEqual([]);
+    expect(second.evicted_index_ids).toEqual([first.index_id]);
   });
 
   test("getIndexList returns array", () => {
@@ -307,7 +427,6 @@ describe("MCP spatial tools", () => {
       limit: 5,
       offset: 0,
     });
-    if ("error" in result) throw new Error(result.error);
 
     expect(result.count).toBe(5);
     expect(result.total_count).toBe(100);
@@ -322,7 +441,7 @@ describe("MCP spatial tools", () => {
       index_id: "delete-me",
       deleted: true,
     });
-    expect(
+    expect(() =>
       handleQueryRange(registry, {
         index_id: "delete-me",
         x_min: 0,
@@ -330,14 +449,27 @@ describe("MCP spatial tools", () => {
         y_min: 0,
         y_max: 1,
       }),
-    ).toHaveProperty("error");
+    ).toThrow(expect.objectContaining({ code: "ERR_INDEX_NOT_FOUND" }));
   });
 });
 
 describe("MCP file tools", () => {
-  test("inspect nonexistent file returns error", () => {
-    const result = handleFileInspect({ file_path: "/nonexistent/file.csv" });
-    expect(result).toHaveProperty("error");
+  test("inspecting a nonexistent file throws ERR_FILE_NOT_FOUND", () => {
+    expect(() => handleFileInspect({ file_path: "/nonexistent/file.csv" })).toThrow(
+      expect.objectContaining({ code: "ERR_FILE_NOT_FOUND" }),
+    );
+  });
+
+  test("a missing column throws ERR_COLUMN_NOT_FOUND", () => {
+    const root = mkdtempSync(join(tmpdir(), "vizcrush-file-column-"));
+    temporaryDirectories.push(root);
+    const csv = join(root, "data.csv");
+    writeFileSync(csv, "x,y\n1,2\n", "utf8");
+    process.env.VIZCRUSH_ALLOWED_DIRS = root;
+
+    expect(() => handleFileLoad({ file_path: csv, delimiter: ",", x_column: "time" })).toThrow(
+      expect.objectContaining({ code: "ERR_COLUMN_NOT_FOUND" }),
+    );
   });
 
   test("an allowed-directory symlink cannot expose a file outside that directory", () => {
@@ -352,11 +484,12 @@ describe("MCP file tools", () => {
     symlinkSync(outside, symlink);
     process.env.VIZCRUSH_ALLOWED_DIRS = allowed;
 
-    const result = handleFileLoad({ file_path: symlink, delimiter: "," });
-
-    expect(result).toEqual({
-      error: expect.stringContaining("outside allowed directories"),
-    });
+    expect(() => handleFileLoad({ file_path: symlink, delimiter: "," })).toThrow(
+      expect.objectContaining({
+        code: "ERR_FILE_ACCESS_DENIED",
+        message: expect.stringContaining("outside allowed directories"),
+      }),
+    );
   });
 
   test("file loading caps the number of rows returned to an agent", () => {
@@ -378,11 +511,12 @@ describe("MCP file tools", () => {
     writeFileSync(csv, "x,y\n1,2\n", "utf8");
     process.env.VIZCRUSH_ALLOWED_DIRS = "/definitely/missing/vizcrush-directory";
 
-    const result = handleFileInspect({ file_path: csv });
-
-    expect(result).toEqual({
-      error: expect.stringContaining("Configured allowed directory cannot be resolved"),
-    });
+    expect(() => handleFileInspect({ file_path: csv })).toThrow(
+      expect.objectContaining({
+        code: "ERR_FILE_ACCESS_DENIED",
+        message: expect.stringContaining("Configured allowed directory cannot be resolved"),
+      }),
+    );
   });
 
   test("blocks common package-manager credential files inside an allowed directory", () => {
@@ -392,8 +526,11 @@ describe("MCP file tools", () => {
     writeFileSync(npmrc, "//registry.npmjs.org/:_authToken=secret\n", "utf8");
     process.env.VIZCRUSH_ALLOWED_DIRS = root;
 
-    const result = handleFileInspect({ file_path: npmrc });
-
-    expect(result).toEqual({ error: expect.stringContaining("blocked pattern") });
+    expect(() => handleFileInspect({ file_path: npmrc })).toThrow(
+      expect.objectContaining({
+        code: "ERR_FILE_ACCESS_DENIED",
+        message: expect.stringContaining("blocked pattern"),
+      }),
+    );
   });
 });

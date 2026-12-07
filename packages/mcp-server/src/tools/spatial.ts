@@ -7,18 +7,20 @@
 
 import { buildQuadtreeSync, queryRange } from "@vizcrush/spatial";
 import { paginateIndices } from "./bounded-index-store.js";
-import type { SpatialIndexRegistry } from "./spatial-index-registry.js";
+import { assertPairedColumns } from "./errors.js";
+import { indexNotFound, sample2d, type SpatialIndexRegistry } from "./spatial-index-registry.js";
 
 export function handleBuildIndex(
   registry: SpatialIndexRegistry,
   input: { x: number[]; y: number[]; index_id?: string },
 ) {
-  const start = performance.now();
   const { x, y } = input;
+  assertPairedColumns({ x, y });
+  const start = performance.now();
   const id = input.index_id ?? registry.nextId("2d");
 
   const handle = buildQuadtreeSync(new Float64Array(x), new Float64Array(y));
-  registry.set2d(id, { x, y, handle });
+  const stored = registry.set2d(id, { sample: sample2d(x, y), handle });
   const elapsed = performance.now() - start;
 
   const b = handle.bounds;
@@ -26,6 +28,8 @@ export function handleBuildIndex(
     index_id: id,
     point_count: handle.pointCount,
     bounds: { x_min: b.xMin, x_max: b.xMax, y_min: b.yMin, y_max: b.yMax },
+    approx_bytes: stored.bytes,
+    evicted_index_ids: stored.evicted,
     elapsed_ms: Math.round(elapsed * 100) / 100,
   };
 }
@@ -43,9 +47,7 @@ export function handleQueryRange(
   },
 ) {
   const entry = registry.get2d(input.index_id);
-  if (!entry) {
-    return { error: `Index '${input.index_id}' not found` };
-  }
+  if (!entry) throw indexNotFound(input.index_id, "2d");
 
   const start = performance.now();
   const page = paginateIndices(
