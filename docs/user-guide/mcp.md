@@ -86,10 +86,14 @@ A tool that cannot run returns an MCP error result (`isError: true`) whose text 
 
 A successful result with `total_count: 0` therefore means the query ran and matched nothing (`count` is the size of the current page).
 
-Arguments that fail a tool's schema, such as `target_points: 1`, are rejected by the MCP SDK before the tool runs. Those also arrive as `isError`, but with a plain-text message instead of this JSON body.
+Arguments that fail a tool's schema, such as `target_points: 1`, and calls to a tool that is not registered are rejected before any tool runs. They carry the same body, with `ERR_INVALID_INPUT` or `ERR_UNKNOWN_TOOL`.
+
+Resources have no error result, so reading `vizcrush://indexes/{index_id}` for an index that is not stored fails with JSON-RPC error `-32002` whose `data` is `{ code: "ERR_INDEX_NOT_FOUND", message, hint }`. Each stored 2D index is listed as its own resource.
 
 | Code                                                                                                          | Meaning                                                                           |
 | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `ERR_INVALID_INPUT`                                                                                           | Arguments do not match the tool's schema; the message lists each one              |
+| `ERR_UNKNOWN_TOOL`                                                                                            | No such tool, or it is outside the active toolset                                 |
 | `ERR_EMPTY_INPUT`                                                                                             | A coordinate array is empty                                                       |
 | `ERR_LENGTH_MISMATCH`                                                                                         | Paired coordinate arrays differ in length                                         |
 | `ERR_UNSORTED_X`                                                                                              | A downsampler received decreasing `x`; repeated values are allowed                |

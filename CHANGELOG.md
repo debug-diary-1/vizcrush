@@ -1,5 +1,12 @@
 # Changelog
 
+## MCP failure contract, completed (2026-12-15)
+
+### `@vizcrush/mcp-server` v2.1.0
+
+- Schema failures and unknown tool names now return the coded body too, as `ERR_INVALID_INPUT` and `ERR_UNKNOWN_TOOL`. In 2.0.0 they arrived as `isError` with plain text. A tool outside the active toolset gets a hint naming `--toolset full`.
+- **Fixes the `vizcrush://indexes/{index_id}` resource**, which was registered as a literal URI and so never resolved an index. It is now a template, lists each stored 2D index, and fails with JSON-RPC `-32002` (`data.code: "ERR_INDEX_NOT_FOUND"`) for one that is not stored.
+
 ## MCP failure contract (2026-12-07)
 
 ### `@vizcrush/mcp-server` v2.0.0

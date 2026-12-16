@@ -96,14 +96,66 @@ describe("MCP failure contract", () => {
     expect(mismatched.isError).toBe(true);
     expect(body(mismatched).error.code).toBe("ERR_LENGTH_MISMATCH");
 
-    // Schema failures are rejected by the SDK before the handler: still
-    // isError, but plain text rather than the coded JSON body.
+    await close();
+  });
+
+  test("failures the SDK raises before a handler runs carry a code too", async () => {
+    const { client, close } = await connect({ toolset: "core" });
+
     const invalid = await client.callTool({
-      name: "vizcrush_lttb",
-      arguments: { x: [0, 1], y: [0, 1], target_points: 1 },
+      name: "vizcrush_auto_downsample",
+      arguments: { x: [0, 1], y: "nope", target_points: 1 },
     });
     expect(invalid.isError).toBe(true);
-    expect(() => body(invalid)).toThrow();
+    expect(body(invalid).error).toMatchObject({
+      code: "ERR_INVALID_INPUT",
+      message: expect.stringContaining("y"),
+    });
+    expect(body(invalid).error.message).toContain("target_points");
+
+    const outsideToolset = await client.callTool({ name: "vizcrush_lttb", arguments: {} });
+    expect(outsideToolset.isError).toBe(true);
+    expect(body(outsideToolset).error).toMatchObject({
+      code: "ERR_UNKNOWN_TOOL",
+      hint: expect.stringContaining("full"),
+    });
+
+    const unknown = await client.callTool({ name: "vizcrush_nope", arguments: {} });
+    expect(body(unknown).error).toMatchObject({
+      code: "ERR_UNKNOWN_TOOL",
+      hint: expect.not.stringContaining("full"),
+    });
+
+    await close();
+  });
+
+  test("the index detail resource reads a stored index and rejects a missing one", async () => {
+    const { client, close } = await connect();
+    await client.callTool({
+      name: "vizcrush_build_index",
+      arguments: { x: [0, 1], y: [2, 3], index_id: "my pts" },
+    });
+
+    // "." cannot round-trip through a URI, so it is not offered as one.
+    await client.callTool({
+      name: "vizcrush_build_index",
+      arguments: { x: [0, 1], y: [2, 3], index_id: "." },
+    });
+
+    const listed = (await client.listResources()).resources.map((resource) => resource.uri);
+    expect(listed).toContain("vizcrush://indexes/my%20pts");
+    expect(listed).toHaveLength(2);
+
+    const detail = await client.readResource({ uri: "vizcrush://indexes/my%20pts" });
+    expect(JSON.parse((detail.contents[0] as { text: string }).text)).toMatchObject({
+      index_id: "my pts",
+      point_count: 2,
+    });
+
+    await expect(client.readResource({ uri: "vizcrush://indexes/gone" })).rejects.toMatchObject({
+      code: -32002,
+      data: { code: "ERR_INDEX_NOT_FOUND" },
+    });
 
     await close();
   });
