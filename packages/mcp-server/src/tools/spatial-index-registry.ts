@@ -98,7 +98,7 @@ export class SpatialIndexRegistry {
 
   detail2d(id: string) {
     const entry = this.#indexes2d.get(id);
-    if (!entry) return { error: `Index '${id}' not found` };
+    if (!entry) throw indexNotFound(id, "2d");
     return {
       index_id: id,
       point_count: entry.handle.pointCount,

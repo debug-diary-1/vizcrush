@@ -3,10 +3,13 @@
  * a `ToolError`; `registerTool` turns it into an `isError: true` response whose
  * body is `{ error: { code, message, hint? } }`. A successful response with
  * `total_count: 0` therefore always means "the query ran and matched nothing" — never
- * "the query could not run". Schema failures never reach a handler: the SDK
- * rejects them first, as `isError` with plain text.
+ * "the query could not run". Schema failures and unknown tool names never
+ * reach a handler: the SDK rejects them first, and `codeSdkToolFailures` gives
+ * those the same body (`ERR_INVALID_INPUT`, `ERR_UNKNOWN_TOOL`).
  */
 export type ToolErrorCode =
+  | "ERR_INVALID_INPUT"
+  | "ERR_UNKNOWN_TOOL"
   | "ERR_EMPTY_INPUT"
   | "ERR_LENGTH_MISMATCH"
   | "ERR_UNSORTED_X"

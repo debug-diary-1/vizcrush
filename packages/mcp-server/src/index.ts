@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 
 import { createRequire } from "node:module";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+  CallToolRequestSchema,
+  McpError,
+  type CallToolResult,
+} from "@modelcontextprotocol/sdk/types.js";
 import { z, type ZodRawShape } from "zod";
 import {
   DownsampleInput,
@@ -47,7 +52,7 @@ import {
   handleShapeSimilarity,
 } from "./tools/ai.js";
 import { SpatialIndexRegistry } from "./tools/spatial-index-registry.js";
-import { toToolErrorPayload } from "./tools/errors.js";
+import { ToolError, toToolErrorPayload } from "./tools/errors.js";
 import { configuredToolset, inToolset, type Toolset } from "./tools/toolsets.js";
 
 /**
@@ -76,12 +81,97 @@ function registerTool(server: McpServer, tool: ToolDescriptor): void {
         content: [{ type: "text", text: JSON.stringify(await tool.handler(input), null, 2) }],
       };
     } catch (error) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: JSON.stringify(toToolErrorPayload(error), null, 2) }],
-      };
+      return errorResult(error);
     }
   });
+}
+
+function errorResult(error: unknown): CallToolResult {
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(toToolErrorPayload(error), null, 2) }],
+  };
+}
+
+function isCodedFailure(result: CallToolResult): boolean {
+  const first = result.content[0];
+  if (first?.type !== "text") return false;
+  try {
+    return typeof JSON.parse(first.text)?.error?.code === "string";
+  } catch {
+    return false;
+  }
+}
+
+/** Names why the SDK refused a call it never passed to a handler. */
+function classifySdkFailure(
+  name: string,
+  args: unknown,
+  registered: Map<string, ToolDescriptor>,
+  toolset: Toolset,
+  sdkMessage: string,
+): ToolError {
+  const tool = registered.get(name);
+  if (!tool) {
+    return new ToolError(
+      "ERR_UNKNOWN_TOOL",
+      `No tool '${name}' is registered.`,
+      inToolset(name, "full")
+        ? `It is outside the '${toolset}' toolset; start the server with --toolset full.`
+        : "List the tools to see the registered names.",
+    );
+  }
+  const parsed = z.object(tool.schema).safeParse(args ?? {});
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) =>
+      issue.path.length ? `${issue.path.join(".")}: ${issue.message}` : issue.message,
+    );
+    return new ToolError(
+      "ERR_INVALID_INPUT",
+      `Invalid arguments for ${name}: ${issues.join("; ")}`,
+      "Fix the listed arguments to match the tool's input schema, then retry.",
+    );
+  }
+  return new ToolError("ERR_INTERNAL", sdkMessage);
+}
+
+/**
+ * The SDK answers schema failures and unknown tool names itself, as `isError`
+ * with plain text. This wraps the `tools/call` handler it installs so those
+ * failures leave with the coded body every handler failure already has. Call
+ * it before the first tool is registered. Classification runs only on the
+ * failure path, so a successful call is validated once.
+ */
+function codeSdkToolFailures(
+  server: McpServer,
+  registered: Map<string, ToolDescriptor>,
+  toolset: Toolset,
+): void {
+  const lowLevel = server.server;
+  const setRequestHandler = lowLevel.setRequestHandler.bind(lowLevel) as (
+    schema: unknown,
+    handler: (request: any, extra: any) => unknown,
+  ) => void;
+  lowLevel.setRequestHandler = ((schema: unknown, handler: (r: any, e: any) => unknown) => {
+    if (schema !== CallToolRequestSchema) return setRequestHandler(schema, handler);
+    return setRequestHandler(schema, async (request, extra) => {
+      const result = (await handler(request, extra)) as CallToolResult;
+      if (!result?.isError || !Array.isArray(result.content) || isCodedFailure(result)) {
+        return result;
+      }
+      const first = result.content[0];
+      const { name, arguments: args } = request.params;
+      return errorResult(
+        classifySdkFailure(
+          name,
+          args,
+          registered,
+          toolset,
+          first?.type === "text" ? first.text : "The call failed.",
+        ),
+      );
+    });
+  }) as typeof lowLevel.setRequestHandler;
 }
 
 function createTools(registry: SpatialIndexRegistry): ToolDescriptor[] {
@@ -282,6 +372,9 @@ export const TOOLS: ToolDescriptor[] = createTools(new SpatialIndexRegistry());
  */
 const PACKAGE_VERSION: string = createRequire(import.meta.url)("../package.json").version;
 
+/** MCP's "resource not found" JSON-RPC code; the SDK's `ErrorCode` omits it. */
+const RESOURCE_NOT_FOUND = -32002;
+
 export interface CreateServerOptions {
   /** Which tools to register. Defaults to `VIZCRUSH_MCP_TOOLSET`, else `full`. */
   toolset?: Toolset;
@@ -295,8 +388,12 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     version: PACKAGE_VERSION,
   });
 
+  const registered = new Map<string, ToolDescriptor>();
+  codeSdkToolFailures(server, registered, toolset);
   for (const tool of createTools(registry)) {
-    if (inToolset(tool.name, toolset)) registerTool(server, tool);
+    if (!inToolset(tool.name, toolset)) continue;
+    registered.set(tool.name, tool);
+    registerTool(server, tool);
   }
 
   // ── MCP Resources (v1.0) — expose spatial indexes ──
@@ -322,19 +419,36 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     };
   });
 
-  server.resource("spatial-index-detail", "vizcrush://indexes/{index_id}", async (uri, params) => {
-    const indexId = (params as any).index_id;
-    const detail = registry.detail2d(indexId);
-    return {
-      contents: [
-        {
-          uri: uri.href,
+  const indexUri = (id: string) => `vizcrush://indexes/${encodeURIComponent(id)}`;
+
+  server.resource(
+    "spatial-index-detail",
+    new ResourceTemplate("vizcrush://indexes/{index_id}", {
+      list: () => ({
+        resources: registry.list2d().map((index) => ({
+          uri: indexUri(index.index_id),
+          name: `spatial index ${index.index_id}`,
           mimeType: "application/json",
-          text: JSON.stringify(detail, null, 2),
-        },
-      ],
-    };
-  });
+        })),
+      }),
+    }),
+    async (uri, variables) => {
+      const indexId = decodeURIComponent(String(variables.index_id));
+      let detail;
+      try {
+        detail = registry.detail2d(indexId);
+      } catch (error) {
+        // Resources have no isError result; a missing one is JSON-RPC -32002.
+        if (!(error instanceof ToolError)) throw error;
+        throw new McpError(RESOURCE_NOT_FOUND, error.message, toToolErrorPayload(error).error);
+      }
+      return {
+        contents: [
+          { uri: uri.href, mimeType: "application/json", text: JSON.stringify(detail, null, 2) },
+        ],
+      };
+    },
+  );
 
   // ── MCP Prompts (v0.3) ──
 
