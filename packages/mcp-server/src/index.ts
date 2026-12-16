@@ -116,7 +116,7 @@ function classifySdkFailure(
     return new ToolError(
       "ERR_UNKNOWN_TOOL",
       `No tool '${name}' is registered.`,
-      inToolset(name, "full")
+      TOOLS.some((known) => known.name === name)
         ? `It is outside the '${toolset}' toolset; start the server with --toolset full.`
         : "List the tools to see the registered names.",
     );
@@ -420,16 +420,22 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
   });
 
   const indexUri = (id: string) => `vizcrush://indexes/${encodeURIComponent(id)}`;
+  // "", "." and ".." do not survive URL normalisation, so they cannot be read
+  // back by URI; they stay visible in the vizcrush://indexes listing.
+  const hasReadableUri = (id: string) => id !== "" && id !== "." && id !== "..";
 
   server.resource(
     "spatial-index-detail",
     new ResourceTemplate("vizcrush://indexes/{index_id}", {
       list: () => ({
-        resources: registry.list2d().map((index) => ({
-          uri: indexUri(index.index_id),
-          name: `spatial index ${index.index_id}`,
-          mimeType: "application/json",
-        })),
+        resources: registry
+          .list2d()
+          .filter((index) => hasReadableUri(index.index_id))
+          .map((index) => ({
+            uri: indexUri(index.index_id),
+            name: `spatial index ${index.index_id}`,
+            mimeType: "application/json",
+          })),
       }),
     }),
     async (uri, variables) => {

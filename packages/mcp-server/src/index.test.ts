@@ -121,7 +121,10 @@ describe("MCP failure contract", () => {
     });
 
     const unknown = await client.callTool({ name: "vizcrush_nope", arguments: {} });
-    expect(body(unknown).error.code).toBe("ERR_UNKNOWN_TOOL");
+    expect(body(unknown).error).toMatchObject({
+      code: "ERR_UNKNOWN_TOOL",
+      hint: expect.not.stringContaining("full"),
+    });
 
     await close();
   });
@@ -133,8 +136,15 @@ describe("MCP failure contract", () => {
       arguments: { x: [0, 1], y: [2, 3], index_id: "my pts" },
     });
 
+    // "." cannot round-trip through a URI, so it is not offered as one.
+    await client.callTool({
+      name: "vizcrush_build_index",
+      arguments: { x: [0, 1], y: [2, 3], index_id: "." },
+    });
+
     const listed = (await client.listResources()).resources.map((resource) => resource.uri);
     expect(listed).toContain("vizcrush://indexes/my%20pts");
+    expect(listed).toHaveLength(2);
 
     const detail = await client.readResource({ uri: "vizcrush://indexes/my%20pts" });
     expect(JSON.parse((detail.contents[0] as { text: string }).text)).toMatchObject({
