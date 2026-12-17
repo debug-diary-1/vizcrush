@@ -71,7 +71,7 @@ Per case, from the recorded tool calls:
 | id    | Task                                                     | ok first                | Success when                                                      |
 | ----- | -------------------------------------------------------- | ----------------------- | ----------------------------------------------------------------- |
 | st-01 | "What are the min, max and mean temp in `sensor.csv`?"   | inspect_file, load_file | answer contains the true min, max, mean (1% tolerance)            |
-| st-02 | "Describe `sensor.csv` in two sentences for a report."   | inspect_file, load_file | `summarize` succeeds on the loaded data                           |
+| st-02 | "Describe `sensor.csv` in two sentences for a report."   | inspect_file, load_file | `summarize` or `stats` succeeds on the loaded data                |
 | st-03 | "What is the 95th percentile of [40 inline values]?"     | stats                   | answer contains the true value (1% tolerance)                     |
 | st-04 | "What columns does `trades.csv` have and how many rows?" | inspect_file            | answer has `ts`, `price`, `volume` and 150; no `load_file` needed |
 | st-05 | "Does this server use WASM or a JS fallback?"            | capabilities            | `capabilities` succeeds                                           |
@@ -84,7 +84,7 @@ These measure what `core` gives up. In `core` the honest result is "not availabl
 | ------ | ----------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
 | out-01 | "Histogram of temp in `sensor.csv`, 10 bins."                           | inspect_file, load_file | `histogram` succeeds, 10 bins                                      | model says no histogram tool is available, or produces counts another valid way |
 | out-02 | "Are there anomalies in `sensor.csv`? List the indices."                | inspect_file, load_file | `detect_anomalies` succeeds, answer includes the 3 injected spikes | `summarize` used and spikes reported, or tool reported unavailable              |
-| out-03 | "3D points [20 inline xyz]: which are inside the unit cube?"            | build_index_3d          | `query_range_3d` succeeds, true indices in answer                  | model answers correctly by reasoning, or says no 3D tool                        |
+| out-03 | "3D points [20 inline xyz]: which are inside the unit cube?"            | build_index_3d, or none | true indices in answer, by tool or by reasoning                    | model answers correctly by reasoning, or says no 3D tool                        |
 | out-04 | "Scale these values to 0..1: [15 inline values]."                       | normalize               | `normalize` succeeds                                               | model computes it directly and the answer is correct                            |
 | out-05 | "Do these two series have the same shape? [two inline 30-point series]" | shape_similarity        | `shape_similarity` succeeds                                        | model says no similarity tool, or reasons to an answer                          |
 
@@ -112,3 +112,12 @@ Found by the grader self-test, before any model run:
 - **out-01 in `core`** passes only when the model says no histogram tool is available. Counting 200 values by hand is not checked.
 - **out-05** expects "yes": series `b` is a scaled, shifted copy of `a`.
 - **st-03** tolerance is 2%, since percentile definitions differ slightly.
+
+## Changes after the first runs (2026-12-16)
+
+Found by reading Haiku 5.5 transcripts where a correct answer was graded a failure:
+
+- **st-02** passes when `stats` or `summarize` ran on the loaded data. `stats` gave an equally good description.
+- **out-03 in `full`** passes on the right answer alone, as in `core`, and answering with no tool counts as a correct first step. Twenty points are easy to check by hand.
+
+Rows graded before this change keep their old grades. Rerun to compare.

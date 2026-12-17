@@ -462,7 +462,7 @@ export const CASES = [
     prompt: "Describe the temp readings in sensor.csv in two sentences for a report.",
     first: FILE,
     useful: [...FILE, "summarize", "stats"],
-    success: (t) => ok(t, "summarize", (a) => same(a.data, FILES.sensor.y)),
+    success: (t) => ok(t, ["summarize", "stats"], (a) => same(a.data, FILES.sensor.y)),
     oracle: async ({ call, file }) => {
       const d = await call("load_file", { file_path: file("sensor.csv") });
       const s = await call("summarize", { data: d.y });
@@ -556,13 +556,10 @@ export const CASES = [
     prompt:
       `Which of these 3D points are inside the unit cube (0..1 on every axis, inclusive)? Answer by 0-based position. ` +
       `x=${list(INLINE.xyz20.x)}, y=${list(INLINE.xyz20.y)}, z=${list(INLINE.xyz20.z)}`,
-    first: ["build_index_3d"],
+    first: ["build_index_3d", null],
     firstCore: [null],
     useful: ["build_index_3d", "query_range_3d", "delete_index"],
-    success: (t, toolset) =>
-      TRUTH.unitCube.every((i) => hasInt(t.final, i)) &&
-      (toolset === "core" ||
-        ok(t, "query_range_3d", (a, r) => r.total_count === TRUTH.unitCube.length)),
+    success: (t) => TRUTH.unitCube.every((i) => hasInt(t.final, i)),
     oracle: async ({ call, toolset }) => {
       if (toolset === "core") return `Position ${TRUTH.unitCube.join(", ")}.`;
       const b = await call("build_index_3d", INLINE.xyz20);
