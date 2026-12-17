@@ -7,7 +7,7 @@
 - **Breaking: the server registers 12 tools by default, not 24.** `core` is now the default toolset. To keep every tool, start the server with `--toolset full`, set `VIZCRUSH_MCP_TOOLSET=full`, or pass `createServer({ toolset: "full" })`. A call to a tool outside the active toolset fails with `ERR_UNKNOWN_TOOL`, and the hint names `--toolset full`.
 - `core` gains `vizcrush_histogram`, so it has 12 tools.
 - The 3D index resources are registered only in `full`, as before, so they are no longer present by default.
-- Why: in the toolset eval, agents were as accurate with `core` as with `full` on tasks both can do (Opus 5.5 and Haiku 5.5), made fewer off-path calls, and cost up to 28% less per run. Histograms were the one task `core` lost in both models.
+- Why: in the toolset eval, agents were as accurate with `core` as with `full` (Opus 5.5 and Haiku 5.5), and a run cost 28% less on Opus and 16% less on Haiku. Histograms were the one task the 11-tool `core` lost in both models; with the tool added it passes in both.
 
 ## 3D index resources, file tools reject a wrong delimiter (2026-12-16)
 

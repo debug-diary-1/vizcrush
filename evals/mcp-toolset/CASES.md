@@ -126,4 +126,4 @@ Rows graded before this change keep their old grades. Rerun to compare.
 
 - `core` is the shipped default and has 12 tools: `vizcrush_histogram` was added because out-01 was the one task `core` lost in both models.
 - **out-01** is graded the same way in both toolsets and is tagged with section D.
-- Runs made before this change used the 11-tool `core`. The 12-tool set has not been run against a model yet.
+- Runs made before this change used the 11-tool `core`. Rerun with 12 tools, `core` passes out-01 in both models and matches `full` on every section.
