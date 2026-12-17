@@ -1,5 +1,12 @@
 # Changelog
 
+## File tools reject a wrong delimiter (2026-12-16)
+
+### `@vizcrush/mcp-server` v2.1.1
+
+- **Fixes silent garbage from `vizcrush_load_file`.** Loading a `;`-delimited file with the default `,` returned success with one column used as both `x` and `y`. A delimiter that leaves the header unsplit while `,`, `;`, tab or `|` would split it now fails with `ERR_DELIMITER_MISMATCH`, and the hint names the likely delimiter. `vizcrush_inspect_file` does the same.
+- Cells must be wholly numeric. `2abc` or `5;2` was read as `2` or `5`; such rows are now counted in `skipped_rows`.
+
 ## MCP failure contract, completed (2026-12-15)
 
 ### `@vizcrush/mcp-server` v2.1.0

@@ -556,6 +556,49 @@ describe("MCP file tools", () => {
     expect(result).toMatchObject({ point_count: 2, truncated: true });
   });
 
+  test("a delimiter that does not split the header is an error naming the likely one", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "vizcrush-file-parse-"));
+    temporaryDirectories.push(tempDir);
+    process.env.VIZCRUSH_ALLOWED_DIRS = tempDir;
+    const csv = join(tempDir, "semi.csv");
+    writeFileSync(csv, "t;v\n0;50.5\n5;51.25\n");
+
+    for (const run of [
+      () => handleFileLoad({ file_path: csv, delimiter: "," }),
+      () => handleFileInspect({ file_path: csv }),
+    ]) {
+      expect(run).toThrow(
+        expect.objectContaining({
+          code: "ERR_DELIMITER_MISMATCH",
+          hint: expect.stringContaining('";"'),
+        }),
+      );
+    }
+    expect(handleFileLoad({ file_path: csv, delimiter: ";" })).toMatchObject({
+      x: [0, 5],
+      y: [50.5, 51.25],
+    });
+
+    // A file that really has one column still loads.
+    const single = join(tempDir, "single.csv");
+    writeFileSync(single, "value\n1\n2\n");
+    expect(handleFileLoad({ file_path: single, delimiter: "," })).toMatchObject({ x: [1, 2] });
+  });
+
+  test("cells that are not wholly numeric are skipped, not truncated to a number", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "vizcrush-file-parse-"));
+    temporaryDirectories.push(tempDir);
+    process.env.VIZCRUSH_ALLOWED_DIRS = tempDir;
+    const csv = join(tempDir, "junk.csv");
+    writeFileSync(csv, "t,v\n0,1.5\n1,2abc\n2,\n3,4e2\n");
+
+    expect(handleFileLoad({ file_path: csv, delimiter: "," })).toMatchObject({
+      x: [0, 3],
+      y: [1.5, 400],
+      skipped_rows: 2,
+    });
+    expect(handleFileInspect({ file_path: csv }).numeric_columns).toEqual(["t"]);
+  });
   test("reports an invalid allowed-directory configuration clearly", () => {
     const root = mkdtempSync(join(tmpdir(), "vizcrush-file-config-"));
     temporaryDirectories.push(root);

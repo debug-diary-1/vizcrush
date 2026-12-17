@@ -20,6 +20,7 @@ export type ToolErrorCode =
   | "ERR_FILE_TOO_LARGE"
   | "ERR_FILE_UNREADABLE"
   | "ERR_FILE_EMPTY"
+  | "ERR_DELIMITER_MISMATCH"
   | "ERR_COLUMN_NOT_FOUND"
   | "ERR_INTERNAL";
 
