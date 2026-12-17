@@ -1,0 +1,40 @@
+{
+  "metrics": [
+    {
+      "id": "success",
+      "kind": "binary",
+      "label": "Success"
+    },
+    {
+      "id": "first_tool_ok",
+      "kind": "binary",
+      "label": "First tool ok"
+    },
+    {
+      "id": "wasted_calls",
+      "kind": "float",
+      "label": "Wasted calls",
+      "better": "lower"
+    }
+  ],
+  "perf_fields": [
+    {
+      "id": "tool_calls",
+      "label": "Tool calls"
+    },
+    {
+      "id": "model_calls",
+      "label": "Model calls"
+    },
+    {
+      "id": "latency_s",
+      "label": "Latency",
+      "unit": "s"
+    }
+  ],
+  "harness_paths": [
+    "evals/mcp-toolset/cases.mjs",
+    "evals/mcp-toolset/harness.mjs",
+    "evals/mcp-toolset/fixtures.mjs"
+  ]
+}

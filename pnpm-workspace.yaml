@@ -2,10 +2,12 @@ packages:
   - "packages/*"
   - "benchmarks"
   - "examples/*"
+  - "evals/*"
   - "test/bundler-fixture"
 
 catalog:
   # ── Runtime deps ──────────────────────────────────────────────
+  "@anthropic-ai/sdk": "1.22.0"
   "@deck.gl/core": "9.4.0"
   "@deck.gl/layers": "9.4.0"
   "@modelcontextprotocol/sdk": "1.32.1"
@@ -71,3 +73,6 @@ overrides:
 # reviewed package here as true (run) or false (skip).
 allowBuilds:
   esbuild: true
+
+minimumReleaseAgeExclude:
+  - "@anthropic-ai/sdk@1.22.0"
