@@ -92,18 +92,19 @@ Stored indexes are readable as resources: `vizcrush://indexes` and `vizcrush://i
 
 Resources have no error result, so reading an index that is not stored fails with JSON-RPC error `-32002` whose `data` is `{ code: "ERR_INDEX_NOT_FOUND", message, hint }`.
 
-| Code                                                                                                          | Meaning                                                                           |
-| ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `ERR_INVALID_INPUT`                                                                                           | Arguments do not match the tool's schema; the message lists each one              |
-| `ERR_UNKNOWN_TOOL`                                                                                            | No such tool, or it is outside the active toolset                                 |
-| `ERR_EMPTY_INPUT`                                                                                             | A coordinate array is empty                                                       |
-| `ERR_LENGTH_MISMATCH`                                                                                         | Paired coordinate arrays differ in length                                         |
-| `ERR_UNSORTED_X`                                                                                              | A downsampler received decreasing `x`; repeated values are allowed                |
-| `ERR_INDEX_NOT_FOUND`                                                                                         | The index was never built, was deleted, or was evicted; rebuild it                |
-| `ERR_INDEX_TOO_LARGE`                                                                                         | One index exceeds the whole byte budget                                           |
-| `ERR_FILE_NOT_FOUND`, `ERR_FILE_ACCESS_DENIED`, `ERR_FILE_TOO_LARGE`, `ERR_FILE_UNREADABLE`, `ERR_FILE_EMPTY` | The file tools refused or could not read the path                                 |
-| `ERR_COLUMN_NOT_FOUND`                                                                                        | `x_column` or `y_column` is not a header; the message lists the available columns |
-| `ERR_INTERNAL`                                                                                                | Anything unexpected                                                               |
+| Code                                                                                                          | Meaning                                                                               |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `ERR_INVALID_INPUT`                                                                                           | Arguments do not match the tool's schema; the message lists each one                  |
+| `ERR_UNKNOWN_TOOL`                                                                                            | No such tool, or it is outside the active toolset                                     |
+| `ERR_EMPTY_INPUT`                                                                                             | A coordinate array is empty                                                           |
+| `ERR_LENGTH_MISMATCH`                                                                                         | Paired coordinate arrays differ in length                                             |
+| `ERR_UNSORTED_X`                                                                                              | A downsampler received decreasing `x`; repeated values are allowed                    |
+| `ERR_INDEX_NOT_FOUND`                                                                                         | The index was never built, was deleted, or was evicted; rebuild it                    |
+| `ERR_INDEX_TOO_LARGE`                                                                                         | One index exceeds the whole byte budget                                               |
+| `ERR_FILE_NOT_FOUND`, `ERR_FILE_ACCESS_DENIED`, `ERR_FILE_TOO_LARGE`, `ERR_FILE_UNREADABLE`, `ERR_FILE_EMPTY` | The file tools refused or could not read the path                                     |
+| `ERR_COLUMN_NOT_FOUND`                                                                                        | `x_column` or `y_column` is not a header; the message lists the available columns     |
+| `ERR_DELIMITER_MISMATCH`                                                                                      | `delimiter` does not split the header but another common one would; the hint names it |
+| `ERR_INTERNAL`                                                                                                | Anything unexpected                                                                   |
 
 `vizcrush_auto_downsample` accepts unordered `x` only with `data_hint: "scatter"`.
 

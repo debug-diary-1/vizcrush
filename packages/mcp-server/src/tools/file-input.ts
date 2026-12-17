@@ -129,6 +129,36 @@ function readValidatedFile(filePath: string): string {
   }
 }
 
+const COMMON_DELIMITERS = [",", ";", "\t", "|"];
+
+/**
+ * Splits the header row. A delimiter that leaves the header in one piece while
+ * another common one would split it is almost always the wrong delimiter, and
+ * loading anyway yields one garbage column, so that is rejected.
+ */
+function splitHeader(headerLine: string, delimiter: string): string[] {
+  const headers = headerLine.split(delimiter).map((h) => h.trim());
+  if (headers.length === 1) {
+    const likely = COMMON_DELIMITERS.find(
+      (candidate) => candidate !== delimiter && headerLine.includes(candidate),
+    );
+    if (likely !== undefined) {
+      throw new ToolError(
+        "ERR_DELIMITER_MISMATCH",
+        `Delimiter ${JSON.stringify(delimiter)} does not split the header '${headers[0]}'.`,
+        `The file looks ${JSON.stringify(likely)}-delimited; retry with delimiter ${JSON.stringify(likely)}.`,
+      );
+    }
+  }
+  return headers;
+}
+
+/** A whole-cell number, or NaN: unlike parseFloat, "5;2" and "2abc" are not numbers. */
+function parseCell(cell: string | undefined): number {
+  const text = cell?.trim() ?? "";
+  return text === "" ? NaN : Number(text);
+}
+
 /**
  * Parse a CSV file into numeric arrays for vizcrush tools.
  * Supports custom delimiters and column selection.
@@ -143,7 +173,7 @@ export function handleFileLoad(input: Omit<FileInputType, "max_rows"> & { max_ro
   if (lines.length === 0) throw new ToolError("ERR_FILE_EMPTY", "File is empty");
 
   const delimiter = input.delimiter;
-  const headers = lines[0].split(delimiter).map((h) => h.trim());
+  const headers = splitHeader(lines[0], delimiter);
 
   // Determine columns
   const xCol = input.x_column ?? headers[0];
@@ -176,8 +206,8 @@ export function handleFileLoad(input: Omit<FileInputType, "max_rows"> & { max_ro
       break;
     }
     const parts = lines[i].split(delimiter);
-    const xVal = parseFloat(parts[xIdx]);
-    const yVal = parseFloat(parts[yIdx]);
+    const xVal = parseCell(parts[xIdx]);
+    const yVal = parseCell(parts[yIdx]);
 
     if (isFinite(xVal) && isFinite(yVal)) {
       x.push(xVal);
@@ -212,7 +242,7 @@ export function handleFileInspect(input: { file_path: string; delimiter?: string
   if (lines.length === 0) throw new ToolError("ERR_FILE_EMPTY", "File is empty");
 
   const delim = input.delimiter ?? ",";
-  const headers = lines[0].split(delim).map((h) => h.trim());
+  const headers = splitHeader(lines[0], delim);
   const rowCount = lines.length - 1;
 
   // Sample first 5 rows
@@ -229,7 +259,7 @@ export function handleFileInspect(input: { file_path: string; delimiter?: string
   }
 
   // Detect numeric columns
-  const numericColumns = headers.filter((h) => sample[h].every((v) => !isNaN(parseFloat(v))));
+  const numericColumns = headers.filter((h) => sample[h].every((v) => isFinite(parseCell(v))));
 
   return {
     file_path: input.file_path,

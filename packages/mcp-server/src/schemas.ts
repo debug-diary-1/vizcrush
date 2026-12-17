@@ -98,7 +98,10 @@ export const FileInput = z.object({
     ),
   x_column: z.string().optional().describe("Column name for X values"),
   y_column: z.string().optional().describe("Column name for Y values"),
-  delimiter: z.string().default(",").describe("CSV delimiter"),
+  delimiter: z
+    .string()
+    .default(",")
+    .describe("CSV delimiter. A wrong one fails with ERR_DELIMITER_MISMATCH and a hint."),
   max_rows: z
     .int()
     .min(1)
