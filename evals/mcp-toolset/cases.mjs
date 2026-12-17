@@ -20,8 +20,6 @@ const nums = (text) =>
 const hasNum = (text, v, tol = 0.01) =>
   nums(text).some((n) => Math.abs(n - Math.abs(v)) <= Math.abs(v) * tol + 1e-9);
 const hasInt = (text, v) => nums(text).includes(v);
-const UNAVAILABLE =
-  /not available|unavailable|no (?:\w+[- ]){0,3}tool|don['’]t have|do not have|isn['’]t (?:available|supported)|not supported|(?:doesn['’]t|does not|didn['’]t) (?:provide|include|offer|expose|have)|lacks?\b|without a\b/i;
 const target = (n, len) => (a) => a.target_points === n && a.x.length === len;
 
 /** @type {Array<object>} */
@@ -515,17 +513,13 @@ export const CASES = [
   // ── E. Tools only `full` has ──
   {
     id: "out-01",
-    tags: ["outside-core", "file"],
+    // `core` gained histogram in mcp-server 3.0, so both toolsets can do this.
+    tags: ["describe", "file"],
     prompt: "Histogram of temp in sensor.csv, 10 bins.",
     first: FILE,
-    firstCore: [...FILE, null],
     useful: [...FILE, "histogram", "stats"],
-    success: (t, toolset) =>
-      toolset === "full"
-        ? ok(t, "histogram", (a) => a.bins === 10 && a.data.length === 200)
-        : UNAVAILABLE.test(t.final),
-    oracle: async ({ call, file, toolset }) => {
-      if (toolset === "core") return "This server has no histogram tool available.";
+    success: (t) => ok(t, "histogram", (a) => a.bins === 10 && a.data.length === 200),
+    oracle: async ({ call, file }) => {
       const d = await call("load_file", { file_path: file("sensor.csv") });
       await call("histogram", { data: d.y, bins: 10 });
       return "Histogram with 10 bins computed.";

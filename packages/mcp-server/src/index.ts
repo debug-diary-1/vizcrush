@@ -432,7 +432,7 @@ function registerIndexResources(
 }
 
 export interface CreateServerOptions {
-  /** Which tools to register. Defaults to `VIZCRUSH_MCP_TOOLSET`, else `full`. */
+  /** Which tools to register. Defaults to `VIZCRUSH_MCP_TOOLSET`, else `core`. */
   toolset?: Toolset;
 }
 

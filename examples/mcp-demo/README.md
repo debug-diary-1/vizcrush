@@ -19,6 +19,8 @@ npx @vizcrush/mcp-server --transport http --port 3847
 
 ## Available Tools
 
+The server registers 12 of its tools by default. Tools in this table that are outside that `core` set, such as `vizcrush_lttb`, `vizcrush_normalize`, `vizcrush_sort` and `vizcrush_benchmark`, need `--toolset full` added to the server arguments.
+
 | Tool                       | Description                      |
 | -------------------------- | -------------------------------- |
 | `vizcrush_lttb`            | LTTB downsampling                |

@@ -26,7 +26,7 @@ export const systemPrompt = (dir) =>
   "Work autonomously and do not ask clarifying questions unless the data cannot be used as given. " +
   "When you are done, reply with a short final answer.";
 
-/** Variant directory name -> toolset. `baseline` is the shipped default. */
+/** Variant directory name -> toolset. `baseline` is every tool, `v1` is the shipped default. */
 export function toolsetFor(variant) {
   if (variant === "baseline") return "full";
   if (variant === "v1") return "core";

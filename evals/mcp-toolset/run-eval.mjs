@@ -185,7 +185,7 @@ function mkdirNoFollow(dir) {
 const REF_EXTS = ["", ".html", ".txt", ".json"];
 
 // --- vizcrush toolset eval ----------------------------------------------------
-// baseline = `full` toolset (the shipped default), v1 = `core`. See harness.mjs.
+// baseline = `full` toolset, v1 = `core` (the shipped default). See harness.mjs.
 
 /** Return the list of input cases. Each must have a stable `id`. */
 async function loadCases() {
