@@ -11,7 +11,7 @@ Each case gives a model one user message and the real server's tools over an in-
 | `harness.mjs`  | One trial: fresh server, agent loop, recorded trajectory              |
 | `selftest.mjs` | Proves the grader with no model: oracles pass, do-nothing agents fail |
 | `run-eval.mjs` | Runner (resume, retries, timeouts, error sidecar)                     |
-| `results/`     | `baseline/` is `full`, `v1/` is `core`                                |
+| `results/`     | Seed for a results directory: metric config and the `v1` change note  |
 
 ## Run
 
@@ -20,11 +20,19 @@ From the repo root, after `pnpm install` and `pnpm --filter @vizcrush/mcp-server
 ```bash
 node evals/mcp-toolset/selftest.mjs          # free, no API calls
 
+# Results go outside the repo, in a folder no sync tool touches (see below).
+FLOW=~/.local/state/vizcrush-eval/mcp-toolset
+mkdir -p "$FLOW" && cp -R evals/mcp-toolset/results/_state.json evals/mcp-toolset/results/v1 "$FLOW"/
+
 # Paid. Needs Anthropic credentials (ant auth login, or ANTHROPIC_API_KEY).
 # The first run of a changed harness must add --approve-harness.
-node evals/mcp-toolset/run-eval.mjs --flow evals/mcp-toolset/results --variant baseline --model claude-opus-5-5 --reps 3 --timeout-s 300
-node evals/mcp-toolset/run-eval.mjs --flow evals/mcp-toolset/results --variant v1       --model claude-opus-5-5 --reps 3 --timeout-s 300
+node evals/mcp-toolset/run-eval.mjs --flow "$FLOW" --variant baseline --model claude-opus-5-5 --reps 3 --timeout-s 300
+node evals/mcp-toolset/run-eval.mjs --flow "$FLOW" --variant v1       --model claude-opus-5-5 --reps 3 --timeout-s 300
 ```
+
+`baseline/` is `full`, `v1/` is `core`. Use one results directory per model, so rows from different models never share a table.
+
+**Keep the results directory out of synced folders.** Google Drive for desktop, and tools like it, hard-link the files they back up, and the runner refuses any output file that has a second hard link. If the repo sits in a synced folder, `--flow evals/mcp-toolset/results` fails on the first write.
 
 Runs resume: a finished (case, repeat) is skipped. Failed attempts go to `errors.jsonl`, never into the scores.
 
