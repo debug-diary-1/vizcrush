@@ -8,7 +8,7 @@ This means an AI agent can "load my CSV, downsample to 1920 points, detect anoma
 
 [Model Context Protocol](https://modelcontextprotocol.io) is an open standard for AI agents to call tools and access resources from external servers. An MCP server exposes a list of typed tools; an agent picks which ones to call based on user intent.
 
-vizcrush ships with **24 MCP tools** covering downsampling, binning, spatial indexing, statistics, and AI features. The generated [project inventory](../reference/generated-inventory.md) is the canonical list.
+vizcrush ships with **24 MCP tools** covering downsampling, binning, spatial indexing, statistics, and AI features. Twelve are registered by default; see [Toolsets](#toolsets) for the rest. The generated [project inventory](../reference/generated-inventory.md) is the canonical list.
 
 ## Available tools
 
@@ -70,11 +70,15 @@ All tools have Zod-validated schemas (in `packages/mcp-server/src/schemas.ts`) s
 
 ### Toolsets
 
-Every tool is registered by default. Pass `--toolset core` (or set `VIZCRUSH_MCP_TOOLSET=core`) to register 11 intent-level tools instead, for agents that choose badly between near-duplicate primitives:
+By default the server registers the `core` toolset: 12 intent-level tools, so an agent does not have to choose between near-duplicate primitives:
 
-`vizcrush_inspect_file`, `vizcrush_load_file`, `vizcrush_summarize`, `vizcrush_stats`, `vizcrush_ai_auto_optimize`, `vizcrush_auto_downsample`, `vizcrush_bin2d`, `vizcrush_build_index`, `vizcrush_query_range`, `vizcrush_delete_index`, `vizcrush_capabilities`.
+`vizcrush_inspect_file`, `vizcrush_load_file`, `vizcrush_summarize`, `vizcrush_stats`, `vizcrush_histogram`, `vizcrush_ai_auto_optimize`, `vizcrush_auto_downsample`, `vizcrush_bin2d`, `vizcrush_build_index`, `vizcrush_query_range`, `vizcrush_delete_index`, `vizcrush_capabilities`.
 
-`core` keeps `vizcrush_auto_downsample` and drops the individual downsamplers it chooses between, along with the 3D, transform, benchmark, and query-parsing tools. Programmatic servers take the same choice as `createServer({ toolset: "core" })`.
+`core` keeps `vizcrush_auto_downsample` and drops the individual downsamplers it chooses between, along with the 3D, anomaly, transform, benchmark, and query-parsing tools.
+
+Pass `--toolset full` (or set `VIZCRUSH_MCP_TOOLSET=full`) to register all 24. Programmatic servers take the same choice as `createServer({ toolset: "full" })`. Calling a tool outside the active toolset fails with `ERR_UNKNOWN_TOOL` and a hint naming `--toolset full`.
+
+Versions before 3.0 registered all 24 by default. In the [toolset eval](https://github.com/debug-diary-1/vizcrush/tree/main/evals/mcp-toolset), agents were as accurate with `core` as with `full` on the tasks both can do, at lower cost per task.
 
 ### Errors
 

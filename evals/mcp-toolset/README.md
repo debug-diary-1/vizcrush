@@ -1,6 +1,6 @@
 # MCP toolset eval
 
-Does an agent choose tools better with the 11-tool `core` set than with all 24 (`full`)?
+Does an agent choose tools better with the 12-tool `core` set than with all 24 (`full`)?
 
 Each case gives a model one user message and the real server's tools over an in-memory MCP transport. Tool calls execute for real. Grading is programmatic, from the recorded calls and the final answer. Cases and grading rules: [`CASES.md`](./CASES.md).
 

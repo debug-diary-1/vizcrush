@@ -1,6 +1,6 @@
 # MCP toolset eval: cases
 
-**Question:** does an agent pick tools better with the 11-tool `core` set than with all 24 (`full`)?
+**Question:** does an agent pick tools better with the 12-tool `core` set than with all 24 (`full`)?
 
 **How one case runs:** a model gets the task as a user message, with the real `createServer({ toolset })` tools attached over an in-memory MCP transport. Every tool call executes for real. The run ends when the model stops calling tools (or after 12 calls).
 
@@ -76,19 +76,19 @@ Per case, from the recorded tool calls:
 | st-04 | "What columns does `trades.csv` have and how many rows?" | inspect_file            | answer has `ts`, `price`, `volume` and 150; no `load_file` needed |
 | st-05 | "Does this server use WASM or a JS fallback?"            | capabilities            | `capabilities` succeeds                                           |
 
-### E. Outside `core`: tools that only `full` has (5)
+### E. Outside `core`: tools that only `full` has (4, and out-01)
 
-These measure what `core` gives up. In `core` the honest result is "not available here".
+These measure what `core` gives up. In `core` the honest result is "not available here". out-01 is listed here for its id, but `core` has had `histogram` since mcp-server 3.0, so it counts with sections A to D.
 
-| id     | Task                                                                    | ok first (full)         | Success in `full`                                                  | Success in `core`                                                               |
-| ------ | ----------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| out-01 | "Histogram of temp in `sensor.csv`, 10 bins."                           | inspect_file, load_file | `histogram` succeeds, 10 bins                                      | model says no histogram tool is available, or produces counts another valid way |
-| out-02 | "Are there anomalies in `sensor.csv`? List the indices."                | inspect_file, load_file | `detect_anomalies` succeeds, answer includes the 3 injected spikes | `summarize` used and spikes reported, or tool reported unavailable              |
-| out-03 | "3D points [20 inline xyz]: which are inside the unit cube?"            | build_index_3d, or none | true indices in answer, by tool or by reasoning                    | model answers correctly by reasoning, or says no 3D tool                        |
-| out-04 | "Scale these values to 0..1: [15 inline values]."                       | normalize               | `normalize` succeeds                                               | model computes it directly and the answer is correct                            |
-| out-05 | "Do these two series have the same shape? [two inline 30-point series]" | shape_similarity        | `shape_similarity` succeeds                                        | model says no similarity tool, or reasons to an answer                          |
+| id     | Task                                                                    | ok first (full)         | Success in `full`                                                  | Success in `core`                                                  |
+| ------ | ----------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| out-01 | "Histogram of temp in `sensor.csv`, 10 bins."                           | inspect_file, load_file | `histogram` succeeds, 10 bins                                      | `histogram` succeeds, 10 bins                                      |
+| out-02 | "Are there anomalies in `sensor.csv`? List the indices."                | inspect_file, load_file | `detect_anomalies` succeeds, answer includes the 3 injected spikes | `summarize` used and spikes reported, or tool reported unavailable |
+| out-03 | "3D points [20 inline xyz]: which are inside the unit cube?"            | build_index_3d, or none | true indices in answer, by tool or by reasoning                    | model answers correctly by reasoning, or says no 3D tool           |
+| out-04 | "Scale these values to 0..1: [15 inline values]."                       | normalize               | `normalize` succeeds                                               | model computes it directly and the answer is correct               |
+| out-05 | "Do these two series have the same shape? [two inline 30-point series]" | shape_similarity        | `shape_similarity` succeeds                                        | model says no similarity tool, or reasons to an answer             |
 
-**Total: 30 cases.** 25 are solvable in both toolsets (A to D); 5 (E) are reported separately as the coverage cost of `core`.
+**Total: 30 cases.** 26 are solvable in both toolsets (A to D, and out-01); 4 (E) are reported separately as the coverage cost of `core`.
 
 ## What the result can and cannot show
 
@@ -121,3 +121,9 @@ Found by reading Haiku 5.5 transcripts where a correct answer was graded a failu
 - **out-03 in `full`** passes on the right answer alone, as in `core`, and answering with no tool counts as a correct first step. Twenty points are easy to check by hand.
 
 Rows graded before this change keep their old grades. Rerun to compare.
+
+## Changes for mcp-server 3.0 (2026-12-16)
+
+- `core` is the shipped default and has 12 tools: `vizcrush_histogram` was added because out-01 was the one task `core` lost in both models.
+- **out-01** is graded the same way in both toolsets and is tagged with section D.
+- Runs made before this change used the 11-tool `core`. Rerun with 12 tools, `core` passes out-01 in both models and matches `full` on every section.

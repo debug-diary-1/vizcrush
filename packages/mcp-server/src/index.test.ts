@@ -35,7 +35,7 @@ describe("MCP tool registry wiring", () => {
 
   test("createServer + a real client round-trip lists and calls a tool", async () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const server = createServer();
+    const server = createServer({ toolset: "full" });
     const client = new Client({ name: "test-client", version: "0.0.0" });
 
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -58,7 +58,7 @@ describe("MCP tool registry wiring", () => {
 });
 
 describe("MCP failure contract", () => {
-  async function connect(options?: Parameters<typeof createServer>[0]) {
+  async function connect(options: Parameters<typeof createServer>[0] = { toolset: "full" }) {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const server = createServer(options);
     const client = new Client({ name: "test-client", version: "0.0.0" });
@@ -228,12 +228,37 @@ describe("MCP failure contract", () => {
     const { client, close } = await connect({ toolset: "core" });
     const names = (await client.listTools()).tools.map((tool) => tool.name);
 
-    expect(names).toHaveLength(11);
+    expect(names).toHaveLength(12);
     expect(names).toContain("vizcrush_auto_downsample");
+    expect(names).toContain("vizcrush_histogram");
     expect(names).not.toContain("vizcrush_lttb");
     for (const name of names) expect(TOOLS.map((tool) => tool.name)).toContain(name);
 
     await close();
+  });
+
+  test("core is the default toolset; full is opt-in by option or environment", async () => {
+    const saved = process.env.VIZCRUSH_MCP_TOOLSET;
+    const count = async (options: Parameters<typeof createServer>[0]) => {
+      const { client, close } = await connect(options);
+      const { tools } = await client.listTools();
+      await close();
+      return tools.length;
+    };
+    try {
+      delete process.env.VIZCRUSH_MCP_TOOLSET;
+      expect(await count({})).toBe(12);
+      expect(await count({ toolset: "full" })).toBe(TOOLS.length);
+
+      process.env.VIZCRUSH_MCP_TOOLSET = "full";
+      expect(await count({})).toBe(TOOLS.length);
+
+      process.env.VIZCRUSH_MCP_TOOLSET = "everything";
+      expect(await count({})).toBe(12);
+    } finally {
+      if (saved === undefined) delete process.env.VIZCRUSH_MCP_TOOLSET;
+      else process.env.VIZCRUSH_MCP_TOOLSET = saved;
+    }
   });
 });
 

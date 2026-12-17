@@ -90,7 +90,7 @@ for (const toolset of ["full", "core"]) {
     `model loop transcript roles (${roles})`,
   );
   report(
-    requests[0].tools.length === 11 &&
+    requests[0].tools.length === 12 &&
       requests[1].messages.at(-1).content[0].type === "tool_result",
     "model loop sends tools and returns tool results",
   );

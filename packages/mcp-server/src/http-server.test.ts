@@ -177,7 +177,7 @@ describe("MCP HTTP transport", () => {
     try {
       await client.connect(new StreamableHTTPClientTransport(new URL(running.url)));
       const { tools } = await client.listTools();
-      expect(tools.map((tool) => tool.name)).toContain("vizcrush_lttb");
+      expect(tools.map((tool) => tool.name)).toContain("vizcrush_auto_downsample");
     } finally {
       await client.close();
       await running.close();
