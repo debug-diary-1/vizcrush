@@ -35,11 +35,12 @@ export function sample2d(x: ArrayLike<number>, y: ArrayLike<number>) {
 
 export function indexNotFound(id: string, dimension: SpatialDimension): ToolError {
   const build = dimension === "2d" ? "vizcrush_build_index" : "vizcrush_build_index_3d";
+  const resource = dimension === "2d" ? "vizcrush://indexes" : "vizcrush://indexes3d";
   return new ToolError(
     "ERR_INDEX_NOT_FOUND",
     `No ${dimension} index '${id}' is stored.`,
     `It was never built, was deleted, or was evicted. Rebuild it with ${build}; ` +
-      "the vizcrush://indexes resource lists what is stored.",
+      `the ${resource} resource lists what is stored.`,
   );
 }
 
@@ -83,28 +84,40 @@ export class SpatialIndexRegistry {
     return dimension === "2d" ? this.#indexes2d.delete(id) : this.#indexes3d.delete(id);
   }
 
-  usage2d() {
-    return this.#indexes2d.usage();
+  usage(dimension: SpatialDimension) {
+    return this.#store(dimension).usage();
   }
 
-  list2d() {
-    return this.#indexes2d.entries().map(([id, entry]) => ({
+  list(dimension: SpatialDimension) {
+    const store = this.#store(dimension);
+    return store.entries().map(([id, entry]) => ({
       index_id: id,
       point_count: entry.handle.pointCount,
       bounds: entry.handle.bounds,
-      approx_bytes: this.#indexes2d.bytesOf(id),
+      approx_bytes: store.bytesOf(id),
     }));
   }
 
-  detail2d(id: string) {
-    const entry = this.#indexes2d.get(id);
-    if (!entry) throw indexNotFound(id, "2d");
+  /** Throws `ERR_INDEX_NOT_FOUND` when `id` is not stored. */
+  detail(id: string, dimension: SpatialDimension) {
+    const store = this.#store(dimension);
+    const entry = store.get(id);
+    if (!entry) throw indexNotFound(id, dimension);
     return {
       index_id: id,
       point_count: entry.handle.pointCount,
       bounds: entry.handle.bounds,
-      approx_bytes: this.#indexes2d.bytesOf(id),
-      sample_points: entry.sample.map((point, index) => ({ index, ...point })),
+      approx_bytes: store.bytesOf(id),
+      // Only 2D entries keep a preview of their input points.
+      ...("sample" in entry
+        ? { sample_points: entry.sample.map((point, index) => ({ index, ...point })) }
+        : {}),
     };
+  }
+
+  #store(
+    dimension: SpatialDimension,
+  ): BoundedIndexStore<SpatialIndex2dEntry> | BoundedIndexStore<SpatialIndex3dEntry> {
+    return dimension === "2d" ? this.#indexes2d : this.#indexes3d;
   }
 }

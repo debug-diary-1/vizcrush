@@ -88,7 +88,9 @@ A successful result with `total_count: 0` therefore means the query ran and matc
 
 Arguments that fail a tool's schema, such as `target_points: 1`, and calls to a tool that is not registered are rejected before any tool runs. They carry the same body, with `ERR_INVALID_INPUT` or `ERR_UNKNOWN_TOOL`.
 
-Resources have no error result, so reading `vizcrush://indexes/{index_id}` for an index that is not stored fails with JSON-RPC error `-32002` whose `data` is `{ code: "ERR_INDEX_NOT_FOUND", message, hint }`. Each stored 2D index is listed as its own resource.
+Stored indexes are readable as resources: `vizcrush://indexes` and `vizcrush://indexes/{index_id}` for 2D, `vizcrush://indexes3d` and `vizcrush://indexes3d/{index_id}` for 3D. The roots differ because 2D and 3D ids are separate namespaces. Each root reports `usage` against the count and byte bounds, and each stored index is listed as its own resource. The 3D resources exist only where `vizcrush_build_index_3d` is registered, so not in the `core` toolset.
+
+Resources have no error result, so reading an index that is not stored fails with JSON-RPC error `-32002` whose `data` is `{ code: "ERR_INDEX_NOT_FOUND", message, hint }`.
 
 | Code                                                                                                          | Meaning                                                                           |
 | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
