@@ -1,6 +1,6 @@
 # Changelog
 
-## `core` is the default MCP toolset (2026-12-16)
+## `core` is the default MCP toolset (2026-12-17)
 
 ### `@vizcrush/mcp-server` v3.0.0
 
@@ -8,6 +8,7 @@
 - `core` gains `vizcrush_histogram`, so it has 12 tools.
 - The 3D index resources are registered only in `full`, as before, so they are no longer present by default.
 - Why: in the toolset eval, agents were as accurate with `core` as with `full` (Opus 5.5 and Haiku 5.5), and a run cost 28% less on Opus and 16% less on Haiku. Histograms were the one task the 11-tool `core` lost in both models; with the tool added it passes in both.
+- The `vizcrush_query_range` description now tells agents to use it for counting points in a box, even on small inputs. In the eval, Haiku 5.5 counted 25 points by hand in 5 of 6 runs and got the count wrong in 2; with the new description, 3 of 3 runs used the index and were right.
 
 ## 3D index resources, file tools reject a wrong delimiter (2026-12-16)
 

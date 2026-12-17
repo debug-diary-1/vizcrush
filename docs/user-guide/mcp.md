@@ -147,9 +147,9 @@ The MCP server supports two transports:
    }
    ```
 
-3. **Restart Claude Desktop.** You should see "vizcrush" in the MCP servers list with all tools available.
+3. **Restart Claude Desktop.** You should see "vizcrush" in the MCP servers list with the 12 `core` tools. Add `"--toolset", "full"` to `args` for all 24; see [Toolsets](#toolsets).
 
-4. **Try it.** Open a chat and say: _"Load /tmp/data.csv, downsample the value column to 1000 points, and detect any anomalies."_ Claude will pick the right tools and report back.
+4. **Try it.** Open a chat and say: _"Load /tmp/data.csv, downsample the value column to 1000 points, and summarize it."_ Claude will pick the right tools and report back. The summary counts spikes; the dedicated `vizcrush_detect_anomalies` tool needs `--toolset full`.
 
 ## Setup: Claude Code
 
