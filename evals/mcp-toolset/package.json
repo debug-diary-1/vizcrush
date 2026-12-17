@@ -1,0 +1,15 @@
+{
+  "name": "@vizcrush/eval-mcp-toolset",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Eval: does an agent choose tools better with the core MCP toolset than with the full one?",
+  "type": "module",
+  "scripts": {
+    "selftest": "node selftest.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "catalog:",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "@vizcrush/mcp-server": "workspace:^"
+  }
+}

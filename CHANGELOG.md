@@ -1,9 +1,11 @@
 # Changelog
 
-## File tools reject a wrong delimiter (2026-12-16)
+## 3D index resources, file tools reject a wrong delimiter (2026-12-16)
 
-### `@vizcrush/mcp-server` v2.1.1
+### `@vizcrush/mcp-server` v2.2.0
 
+- Adds the `vizcrush://indexes3d` and `vizcrush://indexes3d/{index_id}` resources, so 3D indexes, their approximate bytes, and store usage are visible the way 2D ones are. They are registered only where `vizcrush_build_index_3d` is, so not in the `core` toolset.
+- The `not found` hint for a 3D index now names `vizcrush://indexes3d`.
 - **Fixes silent garbage from `vizcrush_load_file`.** Loading a `;`-delimited file with the default `,` returned success with one column used as both `x` and `y`. A delimiter that leaves the header unsplit while `,`, `;`, tab or `|` would split it now fails with `ERR_DELIMITER_MISMATCH`, and the hint names the likely delimiter. `vizcrush_inspect_file` does the same.
 - Cells must be wholly numeric. `2abc` or `5;2` was read as `2` or `5`; such rows are now counted in `skipped_rows`.
 
