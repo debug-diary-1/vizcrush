@@ -144,7 +144,7 @@ describe("MCP failure contract", () => {
 
     const listed = (await client.listResources()).resources.map((resource) => resource.uri);
     expect(listed).toContain("vizcrush://indexes/my%20pts");
-    expect(listed).toHaveLength(2);
+    expect(listed.filter((uri) => uri.startsWith("vizcrush://indexes/"))).toHaveLength(1);
 
     const detail = await client.readResource({ uri: "vizcrush://indexes/my%20pts" });
     expect(JSON.parse((detail.contents[0] as { text: string }).text)).toMatchObject({
@@ -157,6 +157,45 @@ describe("MCP failure contract", () => {
       data: { code: "ERR_INDEX_NOT_FOUND" },
     });
 
+    await close();
+  });
+
+  test("3D indexes are listed and readable under vizcrush://indexes3d", async () => {
+    const { client, close } = await connect();
+    await client.callTool({
+      name: "vizcrush_build_index_3d",
+      arguments: { x: [0, 1], y: [2, 3], z: [4, 5], index_id: "cloud" },
+    });
+    const read = async (uri: string) =>
+      JSON.parse(((await client.readResource({ uri })).contents[0] as { text: string }).text);
+
+    const all = await read("vizcrush://indexes3d");
+    expect(all.usage).toMatchObject({ entries: 1 });
+    expect(all.indexes).toEqual([
+      expect.objectContaining({ index_id: "cloud", point_count: 2, approx_bytes: 64 }),
+    ]);
+    // 2D and 3D ids are separate namespaces, so the 2D listing stays empty.
+    expect((await read("vizcrush://indexes")).indexes).toEqual([]);
+
+    const listed = (await client.listResources()).resources.map((resource) => resource.uri);
+    expect(listed).toContain("vizcrush://indexes3d/cloud");
+    expect(await read("vizcrush://indexes3d/cloud")).toMatchObject({
+      index_id: "cloud",
+      bounds: expect.objectContaining({ zMin: expect.any(Number) }),
+    });
+
+    await expect(client.readResource({ uri: "vizcrush://indexes3d/gone" })).rejects.toMatchObject({
+      code: -32002,
+      data: { code: "ERR_INDEX_NOT_FOUND", message: expect.stringContaining("3d") },
+    });
+
+    await close();
+  });
+
+  test("the core toolset, which has no 3D tools, exposes no 3D resources", async () => {
+    const { client, close } = await connect({ toolset: "core" });
+    const listed = (await client.listResources()).resources.map((resource) => resource.uri);
+    expect(listed).toEqual(["vizcrush://indexes"]);
     await close();
   });
 
@@ -394,10 +433,10 @@ describe("MCP spatial tools", () => {
 
     expect(first.index_id).toBe("idx_0");
     expect(second.index_id).toBe("idx_0");
-    expect(registry.list2d()).toHaveLength(1);
-    expect(other.list2d()).toHaveLength(1);
-    expect(registry.detail2d(second.index_id)).toMatchObject({ sample_points: [{ x: 0 }] });
-    expect(other.detail2d(first.index_id)).toMatchObject({ sample_points: [{ x: 1 }] });
+    expect(registry.list("2d")).toHaveLength(1);
+    expect(other.list("2d")).toHaveLength(1);
+    expect(registry.detail(second.index_id, "2d")).toMatchObject({ sample_points: [{ x: 0 }] });
+    expect(other.detail(first.index_id, "2d")).toMatchObject({ sample_points: [{ x: 1 }] });
   });
 
   test("build_index + query_range round-trip", () => {
@@ -451,7 +490,7 @@ describe("MCP spatial tools", () => {
   });
 
   test("getIndexList returns array", () => {
-    const list = registry.list2d();
+    const list = registry.list("2d");
     expect(Array.isArray(list)).toBe(true);
   });
 
@@ -460,7 +499,7 @@ describe("MCP spatial tools", () => {
     const y = Array.from({ length: 10 }, (_, i) => i);
     handleBuildIndex(registry, { x, y, index_id: "detail_test" });
 
-    const detail = registry.detail2d("detail_test");
+    const detail = registry.detail("detail_test", "2d");
     expect(detail.point_count).toBe(10);
     expect(detail.sample_points!.length).toBe(10);
   });

@@ -51,7 +51,7 @@ import {
   handleParseQuery,
   handleShapeSimilarity,
 } from "./tools/ai.js";
-import { SpatialIndexRegistry } from "./tools/spatial-index-registry.js";
+import { SpatialIndexRegistry, type SpatialDimension } from "./tools/spatial-index-registry.js";
 import { ToolError, toToolErrorPayload } from "./tools/errors.js";
 import { configuredToolset, inToolset, type Toolset } from "./tools/toolsets.js";
 
@@ -375,6 +375,62 @@ const PACKAGE_VERSION: string = createRequire(import.meta.url)("../package.json"
 /** MCP's "resource not found" JSON-RPC code; the SDK's `ErrorCode` omits it. */
 const RESOURCE_NOT_FOUND = -32002;
 
+/**
+ * Registers the listing and per-index detail resources for one dimension:
+ * `vizcrush://indexes[/{index_id}]` for 2D, `vizcrush://indexes3d[/{index_id}]`
+ * for 3D. The roots differ because 2D and 3D ids are separate namespaces.
+ */
+function registerIndexResources(
+  server: McpServer,
+  registry: SpatialIndexRegistry,
+  dimension: SpatialDimension,
+): void {
+  const root = dimension === "2d" ? "vizcrush://indexes" : "vizcrush://indexes3d";
+  const label = dimension === "2d" ? "spatial" : "spatial-3d";
+  const json = (uri: URL, value: unknown) => ({
+    contents: [
+      { uri: uri.href, mimeType: "application/json", text: JSON.stringify(value, null, 2) },
+    ],
+  });
+  // "", "." and ".." do not survive URL normalisation, so they cannot be read
+  // back by URI; they stay visible in the root listing.
+  const hasReadableUri = (id: string) => id !== "" && id !== "." && id !== "..";
+
+  server.resource(`${label}-indexes`, root, async (uri) =>
+    json(uri, {
+      description: `All ${dimension.toUpperCase()} spatial indexes currently held in memory by vizcrush MCP server.`,
+      usage: registry.usage(dimension),
+      indexes: registry.list(dimension),
+    }),
+  );
+
+  server.resource(
+    `${label}-index-detail`,
+    new ResourceTemplate(`${root}/{index_id}`, {
+      list: () => ({
+        resources: registry
+          .list(dimension)
+          .filter((index) => hasReadableUri(index.index_id))
+          .map((index) => ({
+            uri: `${root}/${encodeURIComponent(index.index_id)}`,
+            name: `${dimension.toUpperCase()} spatial index ${index.index_id}`,
+            mimeType: "application/json",
+          })),
+      }),
+    }),
+    async (uri, variables) => {
+      const indexId = decodeURIComponent(String(variables.index_id));
+      try {
+        return json(uri, registry.detail(indexId, dimension));
+      } catch (error) {
+        // Resources have no isError result; a missing one is JSON-RPC -32002.
+        if (!(error instanceof ToolError)) throw error;
+        throw new McpError(RESOURCE_NOT_FOUND, error.message, toToolErrorPayload(error).error);
+      }
+    },
+  );
+}
+
 export interface CreateServerOptions {
   /** Which tools to register. Defaults to `VIZCRUSH_MCP_TOOLSET`, else `full`. */
   toolset?: Toolset;
@@ -396,65 +452,11 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     registerTool(server, tool);
   }
 
-  // ── MCP Resources (v1.0) — expose spatial indexes ──
+  // ── MCP Resources — expose stored spatial indexes ──
 
-  server.resource("spatial-indexes", "vizcrush://indexes", async (uri) => {
-    const indexes = registry.list2d();
-    return {
-      contents: [
-        {
-          uri: uri.href,
-          mimeType: "application/json",
-          text: JSON.stringify(
-            {
-              description: "All spatial indexes currently held in memory by vizcrush MCP server.",
-              usage: registry.usage2d(),
-              indexes,
-            },
-            null,
-            2,
-          ),
-        },
-      ],
-    };
-  });
-
-  const indexUri = (id: string) => `vizcrush://indexes/${encodeURIComponent(id)}`;
-  // "", "." and ".." do not survive URL normalisation, so they cannot be read
-  // back by URI; they stay visible in the vizcrush://indexes listing.
-  const hasReadableUri = (id: string) => id !== "" && id !== "." && id !== "..";
-
-  server.resource(
-    "spatial-index-detail",
-    new ResourceTemplate("vizcrush://indexes/{index_id}", {
-      list: () => ({
-        resources: registry
-          .list2d()
-          .filter((index) => hasReadableUri(index.index_id))
-          .map((index) => ({
-            uri: indexUri(index.index_id),
-            name: `spatial index ${index.index_id}`,
-            mimeType: "application/json",
-          })),
-      }),
-    }),
-    async (uri, variables) => {
-      const indexId = decodeURIComponent(String(variables.index_id));
-      let detail;
-      try {
-        detail = registry.detail2d(indexId);
-      } catch (error) {
-        // Resources have no isError result; a missing one is JSON-RPC -32002.
-        if (!(error instanceof ToolError)) throw error;
-        throw new McpError(RESOURCE_NOT_FOUND, error.message, toToolErrorPayload(error).error);
-      }
-      return {
-        contents: [
-          { uri: uri.href, mimeType: "application/json", text: JSON.stringify(detail, null, 2) },
-        ],
-      };
-    },
-  );
+  registerIndexResources(server, registry, "2d");
+  // 3D indexes can only exist where the tool that builds them is registered.
+  if (registered.has("vizcrush_build_index_3d")) registerIndexResources(server, registry, "3d");
 
   // ── MCP Prompts (v0.3) ──
 
