@@ -1,6 +1,6 @@
 # Changelog
 
-## `core` is the default MCP toolset (2026-12-16)
+## `core` is the default MCP toolset (2026-12-18)
 
 ### `@vizcrush/mcp-server` v3.0.0
 
