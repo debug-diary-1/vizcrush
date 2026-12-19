@@ -227,8 +227,6 @@ function createTools(registry: SpatialIndexRegistry): ToolDescriptor[] {
       name: "vizcrush_query_range",
       description:
         "Find all points within a bounding box using a previously built spatial index. " +
-        "Use it to count points in a box as well, even for a few dozen points: counting " +
-        "coordinates by hand is error-prone, and total_count is exact. " +
         "total_count 0 means no points matched; a missing index is an ERR_INDEX_NOT_FOUND error.",
       schema: QueryRangeInput.shape,
       handler: (input) => handleQueryRange(registry, input),
