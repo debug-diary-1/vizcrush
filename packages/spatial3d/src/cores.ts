@@ -64,6 +64,15 @@ function buildNode(
   const yMid = (yMin + yMax) / 2;
   const zMid = (zMin + zMax) / 2;
 
+  // One octant per point, as in the Rust kernel's `octant`: a point on a split
+  // plane goes to the upper side. Handing every child the whole list instead
+  // put such points in two leaves (duplicate query results) and never shrank a
+  // set of coincident points (8^MAX_DEPTH leaves).
+  const octs: number[][] = [[], [], [], [], [], [], [], []];
+  for (const i of contained) {
+    octs[(x[i] >= xMid ? 1 : 0) | (y[i] >= yMid ? 2 : 0) | (z[i] >= zMid ? 4 : 0)].push(i);
+  }
+
   return {
     xMin,
     xMax,
@@ -73,14 +82,14 @@ function buildNode(
     zMax,
     indices: [],
     children: [
-      buildNode(x, y, z, contained, xMin, xMid, yMin, yMid, zMin, zMid, depth + 1), // 0: ---
-      buildNode(x, y, z, contained, xMid, xMax, yMin, yMid, zMin, zMid, depth + 1), // 1: +--
-      buildNode(x, y, z, contained, xMin, xMid, yMid, yMax, zMin, zMid, depth + 1), // 2: -+-
-      buildNode(x, y, z, contained, xMid, xMax, yMid, yMax, zMin, zMid, depth + 1), // 3: ++-
-      buildNode(x, y, z, contained, xMin, xMid, yMin, yMid, zMid, zMax, depth + 1), // 4: --+
-      buildNode(x, y, z, contained, xMid, xMax, yMin, yMid, zMid, zMax, depth + 1), // 5: +-+
-      buildNode(x, y, z, contained, xMin, xMid, yMid, yMax, zMid, zMax, depth + 1), // 6: -++
-      buildNode(x, y, z, contained, xMid, xMax, yMid, yMax, zMid, zMax, depth + 1), // 7: +++
+      buildNode(x, y, z, octs[0], xMin, xMid, yMin, yMid, zMin, zMid, depth + 1), // 0: ---
+      buildNode(x, y, z, octs[1], xMid, xMax, yMin, yMid, zMin, zMid, depth + 1), // 1: +--
+      buildNode(x, y, z, octs[2], xMin, xMid, yMid, yMax, zMin, zMid, depth + 1), // 2: -+-
+      buildNode(x, y, z, octs[3], xMid, xMax, yMid, yMax, zMin, zMid, depth + 1), // 3: ++-
+      buildNode(x, y, z, octs[4], xMin, xMid, yMin, yMid, zMid, zMax, depth + 1), // 4: --+
+      buildNode(x, y, z, octs[5], xMid, xMax, yMin, yMid, zMid, zMax, depth + 1), // 5: +-+
+      buildNode(x, y, z, octs[6], xMin, xMid, yMid, yMax, zMid, zMax, depth + 1), // 6: -++
+      buildNode(x, y, z, octs[7], xMid, xMax, yMid, yMax, zMid, zMax, depth + 1), // 7: +++
     ],
   };
 }

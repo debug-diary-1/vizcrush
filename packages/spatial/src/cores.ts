@@ -54,6 +54,15 @@ function buildNode(
   const xMid = (xMin + xMax) / 2;
   const yMid = (yMin + yMax) / 2;
 
+  // One quadrant per point, as in the Rust kernel's `quadrant`: a point on a
+  // split line goes east / north. Handing every child the whole list instead
+  // put such points in two leaves (duplicate query results) and never shrank a
+  // set of coincident points (4^MAX_DEPTH leaves).
+  const quads: number[][] = [[], [], [], []];
+  for (const i of contained) {
+    quads[(y[i] < yMid ? 2 : 0) + (x[i] >= xMid ? 1 : 0)].push(i);
+  }
+
   return {
     xMin,
     xMax,
@@ -61,10 +70,10 @@ function buildNode(
     yMax,
     indices: [],
     children: [
-      buildNode(x, y, contained, xMin, xMid, yMid, yMax, depth + 1), // NW
-      buildNode(x, y, contained, xMid, xMax, yMid, yMax, depth + 1), // NE
-      buildNode(x, y, contained, xMin, xMid, yMin, yMid, depth + 1), // SW
-      buildNode(x, y, contained, xMid, xMax, yMin, yMid, depth + 1), // SE
+      buildNode(x, y, quads[0], xMin, xMid, yMid, yMax, depth + 1), // NW
+      buildNode(x, y, quads[1], xMid, xMax, yMid, yMax, depth + 1), // NE
+      buildNode(x, y, quads[2], xMin, xMid, yMin, yMid, depth + 1), // SW
+      buildNode(x, y, quads[3], xMid, xMax, yMin, yMid, depth + 1), // SE
     ],
   };
 }

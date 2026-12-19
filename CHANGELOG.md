@@ -1,5 +1,13 @@
 # Changelog
 
+## JS quadtree and octree put each point in one leaf (2026-12-18)
+
+### `@vizcrush/spatial` v1.0.2, `@vizcrush/spatial3d` v1.0.2
+
+- **Fixes duplicate results from the JS fallback.** A point exactly on a split line (or plane) was stored in both neighbouring leaves, so `queryRange`, `queryNearest`, `queryRange3d` and `queryNearest3d` could return its index twice once a tree held more than 64 points. 65 points with 63 on the centre line returned 128 indices for a box covering all of them.
+- **Fixes a build that never finished.** More than 64 coincident points were copied into every child down to depth 12 (4^12 leaves in 2D, 8^12 in 3D), exhausting memory. 1000 coincident points now build at once.
+- Each point now goes to exactly one child, as in the Rust kernels, which were not affected. The sync APIs and the MCP server's index tools use the JS path, so `total_count` from `vizcrush_query_range` and `vizcrush_query_range_3d` could be too high.
+
 ## `core` is the default MCP toolset (2026-12-18)
 
 ### `@vizcrush/mcp-server` v3.0.0
