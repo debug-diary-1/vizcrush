@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { buildOctree, queryRange3d, queryNearest3d, frustumCull } from "./index.js";
+import { buildOctreeCore, queryNearest3dCore, queryRange3dCore } from "./cores.js";
 
 function randomPoints(n: number, lo = 0, hi = 100) {
   const x = new Float64Array(n);
@@ -237,5 +238,36 @@ describe("frustumCull", () => {
       mvp,
     );
     expect(result.length).toBe(0);
+  });
+});
+
+// The JS core directly: the async API may dispatch to WASM, which never had
+// these two faults.
+describe("JS octree: one leaf per point", () => {
+  // 65 points forces the first split; 63 of them sit on the x split plane.
+  const x = new Float64Array([0, 10, ...Array.from({ length: 63 }, () => 5)]);
+  const y = new Float64Array([0, 0, ...Array.from({ length: 63 }, (_, i) => i + 1)]);
+  const z = new Float64Array(65);
+
+  it("a point on a split plane is returned once by queryRange3d", () => {
+    const tree = buildOctreeCore(x, y, z);
+    const all = { xMin: -1, xMax: 11, yMin: -1, yMax: 64, zMin: -1, zMax: 1 };
+    const result = queryRange3dCore(tree, all);
+    expect(result.length).toBe(65);
+    expect(new Set(result).size).toBe(65);
+  });
+
+  it("a point on a split plane is returned once by queryNearest3d", () => {
+    const tree = buildOctreeCore(x, y, z);
+    const result = queryNearest3dCore(tree, 5, 30, 0, 10);
+    expect(new Set(result).size).toBe(result.length);
+  });
+
+  it("coincident points build without exhausting memory", () => {
+    const n = 1000;
+    const same = new Float64Array(n).fill(5);
+    const tree = buildOctreeCore(same, same, same);
+    const all = { xMin: 4, xMax: 6, yMin: 4, yMax: 6, zMin: 4, zMax: 6 };
+    expect(queryRange3dCore(tree, all).length).toBe(n);
   });
 });

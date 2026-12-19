@@ -1,6 +1,6 @@
 {
   "name": "@vizcrush/spatial",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Quadtree, hash grid, and Morton-order spatial indexing",
   "keywords": [
     "2d",

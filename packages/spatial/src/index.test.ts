@@ -8,6 +8,7 @@ import {
   hashGridQueryRadius,
   hashGridQueryRange,
 } from "./index.js";
+import { buildQuadtreeCore, queryNearestCore, queryRangeCore } from "./cores.js";
 
 describe("buildQuadtree", () => {
   test("empty data", async () => {
@@ -243,5 +244,34 @@ describe("hashGridQueryRange", () => {
     const grid = await buildHashGrid(x, y, 1);
     const result = hashGridQueryRange(grid, 100, 200, 100, 200);
     expect(result.length).toBe(0);
+  });
+});
+
+// The JS core directly: the async API may dispatch to WASM, which never had
+// these two faults.
+describe("JS quadtree: one leaf per point", () => {
+  // 65 points forces the first split; 63 of them sit on the x split line.
+  const x = new Float64Array([0, 10, ...Array.from({ length: 63 }, () => 5)]);
+  const y = new Float64Array([0, 0, ...Array.from({ length: 63 }, (_, i) => i + 1)]);
+
+  test("a point on a split line is returned once by queryRange", () => {
+    const tree = buildQuadtreeCore(x, y);
+    const result = queryRangeCore(tree, { xMin: -1, xMax: 11, yMin: -1, yMax: 64 });
+    expect(result.length).toBe(65);
+    expect(new Set(result).size).toBe(65);
+  });
+
+  test("a point on a split line is returned once by queryNearest", () => {
+    const tree = buildQuadtreeCore(x, y);
+    const result = queryNearestCore(tree, 5, 30, 10);
+    expect(new Set(result).size).toBe(result.length);
+  });
+
+  test("coincident points build without exhausting memory", () => {
+    const n = 1000;
+    const same = new Float64Array(n).fill(5);
+    const tree = buildQuadtreeCore(same, same);
+    const result = queryRangeCore(tree, { xMin: 4, xMax: 6, yMin: 4, yMax: 6 });
+    expect(result.length).toBe(n);
   });
 });
