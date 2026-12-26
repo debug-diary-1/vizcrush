@@ -150,6 +150,7 @@ export function parseHeader(json: string, headerEnd: number, fileSize: number): 
   const size = DTYPES[dtype].BYTES_PER_ELEMENT;
   add("y", h.y, n * size);
   if (!isFiniteNumber(h.y.min) || !isFiniteNumber(h.y.max)) fail("y.min and y.max must be finite");
+  if (n > 0 && h.y.min > h.y.max) fail(`y.min ${h.y.min} is above y.max ${h.y.max}`);
   if (h.recordBytes !== recordBytesFor(h.mode, size)) {
     fail(`recordBytes is ${String(h.recordBytes)}, expected ${recordBytesFor(h.mode, size)}`);
   }
@@ -158,12 +159,17 @@ export function parseHeader(json: string, headerEnd: number, fileSize: number): 
     if (!isFiniteNumber(h.x?.start) || !isFiniteNumber(h.x.step) || !(h.x.step > 0)) {
       fail("x.start must be finite and x.step finite and positive");
     }
+    // The last x, as every reader computes it: one multiplication, one addition.
+    if (n > 0 && !Number.isFinite(h.x.start + (n - 1) * h.x.step)) {
+      fail(`the last x, x.start + ${n - 1} * x.step, is not finite`);
+    }
   } else {
     if (h.x?.dtype !== "f64") fail('explicit x dtype must be "f64"');
     add("x", h.x, n * 8);
     if (!isFiniteNumber(h.x.min) || !isFiniteNumber(h.x.max) || !isFiniteNumber(h.origin)) {
       fail("x.min, x.max and origin must be finite");
     }
+    if (n > 0 && h.x.min > h.x.max) fail(`x.min ${h.x.min} is above x.max ${h.x.max}`);
   }
 
   if (!Array.isArray(h.levels)) fail('"levels" must be an array');

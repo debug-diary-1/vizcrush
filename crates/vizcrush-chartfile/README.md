@@ -57,9 +57,23 @@ vzc fixture --kind uniform-i32 --count 1000000 --seed 7 --out-prefix /tmp/fx
   decrease.
 - `build` writes the chart to a new file next to the output and renames it
   into place when it is complete: a build that fails leaves an existing
-  output as it was. (An output that is a symbolic link, a device or a pipe is
-  written in place.) An output that is one of the inputs, by any name or
-  link, is refused.
+  output as it was, and a reader never sees half a chart. The new file has
+  the permissions of the one it replaces from the moment it is created.
+  - If that new file cannot be created (the directory does not allow it),
+    the build stops with an error. It never falls back to writing over the
+    old chart.
+  - An output that is a symbolic link keeps the link: the chart is staged
+    beside the file the link names and renamed onto it. That file must
+    exist.
+  - An output that is a device, a pipe or another special file (`/dev/null`,
+    `/dev/stdout`) is written in place. That is deliberate: there is nothing
+    to rename onto and no old chart to protect.
+  - An output that is one of the inputs, by any name or link, is refused.
+- `build --verify` runs `vzc verify` (for the `--base` in use) on the new file
+  before the rename, and keeps the old output if it does not pass. Use it
+  when replacing a file that is being served. It is off by default because
+  it reads the whole file again; it needs an output that can be read back,
+  so not a device or a pipe.
 - Temporary files (spilled levels, the columns of a CSV) go in a directory
   made for the build under `--temp-dir`, private to the user (mode 0700,
   files 0600, created exclusively) and removed when the build ends, whether

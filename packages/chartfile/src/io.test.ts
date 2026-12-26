@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, open as openFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -532,6 +532,116 @@ describe("httpSource", () => {
     controller.abort();
     await expect(view).rejects.toMatchObject({ name: "AbortError" });
     expect(calls.length).toBe(2);
+  });
+});
+
+describe("fileSource and a file that changes under it", () => {
+  const a = buildChartFile({ y: fixture("uniform-i32", 400_000, 5).y });
+  const b = buildChartFile({ y: fixture("uniform-i32", 400_000, 6).y });
+  const near = { xMin: 300_000, xMax: 301_000, width: 100 };
+  const far = { xMin: 100_000, xMax: 101_000, width: 100 };
+
+  async function inDir(run: (path: string, dir: string) => Promise<void>): Promise<void> {
+    const dir = await mkdtemp(join(tmpdir(), "vzc-"));
+    try {
+      const path = join(dir, "a.vzc");
+      await writeFile(path, a);
+      await run(path, dir);
+    } finally {
+      await rm(dir, { recursive: true });
+    }
+  }
+
+  test("an atomic rebuild (a new file renamed over the path) is refused", async () => {
+    expect(b.length).toBe(a.length);
+    await inDir(async (path, dir) => {
+      const source = fileSource(path);
+      const file = await ChartFile.open(source);
+      const before = await file.view(near);
+      await writeFile(join(dir, "new.vzc"), b);
+      await rename(join(dir, "new.vzc"), path);
+      await expect(file.view(far)).rejects.toThrow(
+        /a\.vzc changed while it was open \(it was replaced by another file\); open it again/,
+      );
+      await expect(source.size()).rejects.toThrow(/changed while it was open/);
+      // Blocks read before the change are still the old file's; nothing new is mixed in.
+      const cached = await file.view(near);
+      expect(cached.requests).toBe(0);
+      expect(Array.from(cached.y)).toEqual(Array.from(before.y));
+      // Opened again, it is the new file.
+      const again = await ChartFile.open(fileSource(path));
+      const local = await (await open(b)).view(far);
+      expect(Array.from((await again.view(far)).y)).toEqual(Array.from(local.y));
+    });
+  });
+
+  test("written in place: a later modification time is refused, also at the same size", async () => {
+    await inDir(async (path) => {
+      const file = await ChartFile.open(fileSource(path));
+      await writeFile(path, b);
+      // Not left to the clock: some file systems keep whole seconds.
+      const later = new Date(Date.now() + 5000);
+      await utimes(path, later, later);
+      await expect(file.view(far)).rejects.toThrow(
+        /changed while it was open \(it was written to at \d{4}-.*\); open it again/,
+      );
+    });
+  });
+
+  test("truncated or extended: the size gives it away", async () => {
+    for (const grow of [false, true]) {
+      await inDir(async (path) => {
+        const file = await ChartFile.open(fileSource(path));
+        const handle = await openFile(path, "r+");
+        try {
+          if (grow) await handle.write(new Uint8Array(8), 0, 8, a.length);
+          else await handle.truncate(a.length - 8);
+        } finally {
+          await handle.close();
+        }
+        await expect(file.view(far)).rejects.toThrow(
+          new RegExp(
+            `changed while it was open \\(it had ${a.length} bytes, now ${a.length + (grow ? 8 : -8)}\\); open it again`,
+          ),
+        );
+      });
+    }
+  });
+
+  test("what it cannot see: the same size and the modification time put back", async () => {
+    await inDir(async (path) => {
+      const file = await ChartFile.open(fileSource(path));
+      const { atime, mtime } = await stat(path);
+      const handle = await openFile(path, "r+");
+      try {
+        await handle.write(b, 0, b.length, 0);
+        await handle.utimes(atime, mtime);
+      } finally {
+        await handle.close();
+      }
+      const local = await (await open(b)).view(far);
+      // Only when the file system gave the time back exactly (it keeps
+      // nanoseconds, a Date milliseconds) is the rewrite invisible.
+      const answer = await file.view(far).then(
+        (view) => Array.from(view.y),
+        (error: Error) => error.message,
+      );
+      if (typeof answer === "string") expect(answer).toMatch(/it was written to at/);
+      else expect(answer).toEqual(Array.from(local.y));
+    });
+  });
+
+  test("an untouched file is read any number of times", async () => {
+    await inDir(async (path) => {
+      const source = fileSource(path);
+      const file = await ChartFile.open(source);
+      for (const viewport of [near, far, near]) {
+        expect((await file.view(viewport)).visiblePoints).toBe(1000);
+      }
+      expect(await source.size()).toBe(a.length);
+      // Reading it changes its access time, not what it is.
+      expect((await file.view({ xMin: 5000, xMax: 6000, width: 100 })).visiblePoints).toBe(1000);
+    });
   });
 });
 

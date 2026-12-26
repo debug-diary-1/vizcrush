@@ -1,4 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -386,6 +397,70 @@ describe("server", () => {
     expect(after.headers.get("etag")).not.toBe(before);
     expect((await after.arrayBuffer()).byteLength).toBe(700);
   });
+
+  it("sends the bytes of the file its headers describe when the file is replaced meanwhile", async () => {
+    // The response waits 150 ms before its body; the file is renamed over in
+    // between, as a rebuild would, with other bytes of another length.
+    const slow = createStaticServer({ root: directory, latencyMs: 150 });
+    const { origin: slowOrigin } = await slow.listen(0);
+    const path = join(directory, "replaced.vzc");
+    const first = Buffer.alloc(5000, "a");
+    const second = Buffer.alloc(3000, "b");
+    try {
+      writeFileSync(path, first);
+      utimesSync(path, 1_700_000_000, 1_700_000_000);
+      const tag = entityTag(statSync(path));
+      const pending = fetch(`${slowOrigin}/replaced.vzc`, {
+        headers: { Range: "bytes=1000-4999" },
+      });
+      await new Promise((done) => setTimeout(done, 50));
+      writeFileSync(`${path}.next`, second);
+      renameSync(`${path}.next`, path);
+      const response = await pending;
+      expect(response.status).toBe(206);
+      expect(response.headers.get("etag")).toBe(tag);
+      expect(response.headers.get("content-range")).toBe("bytes 1000-4999/5000");
+      const bytes = Buffer.from(await response.arrayBuffer());
+      expect(bytes.equals(first.subarray(1000, 5000))).toBe(true);
+      // The next request sees the new file, under its own tag.
+      const next = await fetch(`${slowOrigin}/replaced.vzc`);
+      expect(next.headers.get("etag")).not.toBe(tag);
+      expect(Buffer.from(await next.arrayBuffer()).equals(second)).toBe(true);
+    } finally {
+      await slow.close();
+    }
+  });
+
+  // Counted where the system lists a process's open files.
+  const countable = existsSync("/proc/self/fd");
+  it.skipIf(!countable)(
+    "leaves no file open after HEAD, 416, an empty file and a client that goes away",
+    async () => {
+      const open = () => readdirSync("/proc/self/fd").length;
+      const slow = createStaticServer({ root: directory, kbps: 64 });
+      const { origin: slowOrigin } = await slow.listen(0);
+      writeFileSync(join(directory, "empty.vzc"), "");
+      try {
+        const before = open();
+        for (let i = 0; i < 20; i++) {
+          await fetch(`${origin}/data.vzc`, { method: "HEAD" });
+          await (await fetch(`${origin}/data.vzc`, { headers: { Range: "bytes=5000-" } })).text();
+          await (await fetch(`${origin}/empty.vzc`)).text();
+          await (await fetch(`${origin}/data.vzc`)).arrayBuffer();
+          // 1,000 bytes at 8 kB/s take 125 ms: gone after 20.
+          const gone = new AbortController();
+          const request = fetch(`${slowOrigin}/data.vzc`, { signal: gone.signal });
+          setTimeout(() => gone.abort(), 20);
+          await request.then((response) => response.arrayBuffer()).catch(() => {});
+        }
+        await new Promise((done) => setTimeout(done, 300));
+        // Sockets come and go; twenty rounds of leaked files would not.
+        expect(open() - before).toBeLessThan(10);
+      } finally {
+        await slow.close();
+      }
+    },
+  );
 });
 
 describe("symbolic links", () => {

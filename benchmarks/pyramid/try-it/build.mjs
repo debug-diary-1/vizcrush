@@ -22,7 +22,12 @@
 //
 // Everything is built in a hidden folder inside --out and moved into place
 // only after every check has passed, so a build that fails leaves the three
-// files as they were: those of the last good build, or none.
+// files as they were: those of the last good build, or none. That holds for a
+// failure while they are moved, too: the ones already replaced are put back.
+// One build writes to a folder at a time; a second one stops with a message
+// rather than clear away what the first is building. release.mjs has both,
+// and says what is not atomic: for the few milliseconds the files are moved,
+// a reader of the folder can get one new file and one old.
 
 import { spawnSync } from "node:child_process";
 import {
@@ -32,9 +37,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
-  readdirSync,
   readSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -44,6 +47,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "vite";
 import { parseFlags, repositoryRoot } from "../measure.mjs";
+import { acquireLock, clearAbandoned, createStaging, replaceFiles } from "./release.mjs";
 
 const flags = parseFlags(process.argv.slice(2), {
   data: "",
@@ -53,7 +57,6 @@ const flags = parseFlags(process.argv.slice(2), {
   sample: true,
 });
 const out = resolve(flags.out);
-const STAGING_PREFIX = ".building-";
 const readerEntry = join(repositoryRoot, "packages/chartfile/dist/index.js");
 if (!existsSync(readerEntry)) {
   throw new Error(
@@ -61,17 +64,21 @@ if (!existsSync(readerEntry)) {
   );
 }
 mkdirSync(out, { recursive: true });
-const scratch = mkdtempSync(join(tmpdir(), "vzc-try-it-build-"));
-// Inside --out, so that moving a finished file into place is a rename on one
-// file system and never a copy that could stop half way, and so that the
-// 28 MB sample is never written anywhere git does not already ignore. What a
-// killed build left behind is cleared first.
-for (const name of readdirSync(out)) {
-  if (name.startsWith(STAGING_PREFIX)) rmSync(join(out, name), { recursive: true, force: true });
-}
-const staging = mkdtempSync(join(out, STAGING_PREFIX));
+// One build per output folder: a second one stops here.
+const lock = acquireLock(out);
+let scratch = null;
+let staging = null;
 
 try {
+  // What a killed build left behind is cleared first; what a build that is
+  // still running owns is not.
+  clearAbandoned(out);
+  scratch = mkdtempSync(join(tmpdir(), "vzc-try-it-build-"));
+  // Inside --out, so that moving a finished file into place is a rename on
+  // one file system and never a copy that could stop half way, and so that
+  // the 28 MB sample is never written anywhere git does not already ignore.
+  staging = createStaging(out);
+
   // viewer.js: the example's module, importing the reader from the file beside it.
   const viewerSource = readFileSync(
     join(repositoryRoot, "examples/billion-points/src/viewer.js"),
@@ -181,10 +188,9 @@ try {
     sample = { samples, bytes, builder };
   }
 
-  // Every check has passed: put the files in place.
-  for (const name of ["viewer.js", "chartfile.js", ...(sample ? ["sample.vzc"] : [])]) {
-    renameSync(join(staging, name), join(out, name));
-  }
+  // Every check has passed: put the files in place, all of them or none.
+  lock.assertHeld();
+  replaceFiles(out, staging, ["viewer.js", "chartfile.js", ...(sample ? ["sample.vzc"] : [])]);
 
   console.log(`wrote ${out}`);
   console.log(`  viewer.js     ${statSync(join(out, "viewer.js")).size} bytes`);
@@ -195,6 +201,7 @@ try {
     );
   }
 } finally {
-  rmSync(scratch, { recursive: true, force: true });
-  rmSync(staging, { recursive: true, force: true });
+  if (scratch) rmSync(scratch, { recursive: true, force: true });
+  if (staging) rmSync(staging, { recursive: true, force: true });
+  lock.release();
 }

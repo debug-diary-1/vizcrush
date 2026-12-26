@@ -147,21 +147,54 @@ function windows(span, count) {
   return requests;
 }
 
+// Which viewports each session has been asked for, by their x range. A window
+// is fresh for a session the first time only; with few places a window can be
+// (10,001 points and a span of 10,000 have two) the draws repeat.
+const asked = new Map([
+  [indexed, new Set()],
+  [plain, new Set()],
+]);
+const domain = (request) => `${request.xMin}:${request.xMax}`;
+/** Note the requests as asked of `session`; how many from `from` on were not new. */
+function askedBefore(session, requests, from = requests.length) {
+  const seen = asked.get(session);
+  let repeats = 0;
+  requests.forEach((request, run) => {
+    if (run >= from && seen.has(domain(request))) repeats += 1;
+    seen.add(domain(request));
+  });
+  return repeats;
+}
+
 // Let the engine compile both sessions' code before anything is timed, on
 // windows of every span that are not used again.
 for (const span of spans) {
-  for (const request of windows(span, COMPILE_RUNS)) await indexed.view(request);
-  for (const request of windows(span, WARM_UPS)) await plain.view(request, { backend: "js" });
+  const compile = windows(span, COMPILE_RUNS);
+  askedBefore(indexed, compile);
+  for (const request of compile) await indexed.view(request);
+  const warm = windows(span, WARM_UPS);
+  askedBefore(plain, warm);
+  for (const request of warm) await plain.view(request, { backend: "js" });
 }
 
 const views = [];
 for (const span of spans) {
   const requests = windows(span, WARM_UPS + SAMPLES);
   const singleWindow = span === POINTS;
-  // The one window again and again, with whatever the last call left in the
-  // caches: the best case, given next to the flushed one.
-  const repeated = singleWindow ? await timeViews(indexed, requests, {}, false) : null;
-  const withIndex = await timeViews(indexed, requests, {}, singleWindow);
+  // Timed calls on a viewport the session had answered before. None, unless
+  // the series is not much longer than the span.
+  const timedRepeats = Math.max(
+    askedBefore(indexed, requests, WARM_UPS),
+    askedBefore(plain, requests, WARM_UPS),
+  );
+  const distinctWindows = new Set(requests.slice(WARM_UPS).map(domain)).size;
+  // Windows that repeat are timed as the single window is: after a flush of
+  // the caches, so that a call does not find what the same call left there.
+  const repeatedWindows = singleWindow || timedRepeats > 0;
+  // The same windows again and again, with whatever the last call left in
+  // the caches: the best case, given next to the flushed one.
+  const repeated = repeatedWindows ? await timeViews(indexed, requests, {}, false) : null;
+  const withIndex = await timeViews(indexed, requests, {}, repeatedWindows);
   const withoutIndex = await timeViews(plain, requests, { backend: "js" }, false);
   if (
     withIndex.result.visiblePoints < span ||
@@ -171,7 +204,14 @@ for (const span of spans) {
   }
   views.push({
     visiblePoints: span,
-    windows: singleWindow ? "one window, caches flushed before each call" : "fresh seeded windows",
+    windows: singleWindow
+      ? "one window, caches flushed before each call"
+      : repeatedWindows
+        ? `${distinctWindows} windows repeated over ${SAMPLES} timed calls, caches flushed before each call`
+        : "fresh seeded windows",
+    ...(repeatedWindows && !singleWindow
+      ? { distinctWindows, timedCallsOnRepeatedWindows: timedRepeats }
+      : {}),
     indexMedianMs: withIndex.medianMs,
     indexP95Ms: withIndex.p95Ms,
     indexMinMs: withIndex.minMs,
@@ -225,7 +265,11 @@ const report = {
   warmUps: WARM_UPS,
   samples: SAMPLES,
   statistic:
-    "median and 95th percentile of single calls, each on a viewport not asked for before; speedup is the ratio of medians",
+    "median and 95th percentile of single calls, each on a viewport not asked for before" +
+    (views.some((view) => view.distinctWindows !== undefined)
+      ? " (except in the rows whose `windows` says they repeat: the series is too short for that many places)"
+      : "") +
+    "; speedup is the ratio of medians",
   node: process.version,
   cpu: cpus()[0]?.model ?? "unknown",
   loadAverage1m: { atStart: loadAverageAtStart, atEnd: loadavg()[0] },
@@ -240,6 +284,9 @@ const report = {
   checksum: flushed,
 };
 
+/** Rows whose windows could not all be fresh: too few places for the span. */
+const repeatedRows = views.filter((view) => view.distinctWindows !== undefined);
+
 function row(cells, widths) {
   return cells.map((cell, position) => String(cell).padStart(widths[position])).join("  ");
 }
@@ -247,7 +294,7 @@ function row(cells, widths) {
 const widths = [14, 12, 10, 13, 12, 8, 10, 13];
 console.log(
   `TimeSeriesSession.view, ${POINTS.toLocaleString("en-US")} generated points (${DATA}), ` +
-    `${WIDTH_CSS_PIXELS} px wide, ${SAMPLES} fresh viewports per row (${process.version}), ` +
+    `${WIDTH_CSS_PIXELS} px wide, ${SAMPLES} ${repeatedRows.length > 0 ? "viewports per row, fresh except where noted below" : "fresh viewports per row"} (${process.version}), ` +
     `load average ${loadAverageAtStart.toFixed(2)} at start and ${report.loadAverage1m.atEnd.toFixed(2)} at end`,
 );
 console.log(
@@ -280,6 +327,13 @@ for (const view of views) {
       ],
       widths,
     ),
+  );
+}
+for (const view of repeatedRows) {
+  console.log(
+    `${view.visiblePoints.toLocaleString("en-US")} visible points: ${view.windows}; ` +
+      `asked without the flush it takes ${view.indexRepeatedMedianMs.toFixed(3)} ms ` +
+      `(p95 ${view.indexRepeatedP95Ms.toFixed(3)} ms)`,
   );
 }
 const all = views[views.length - 1];

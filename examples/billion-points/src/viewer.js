@@ -128,7 +128,8 @@ function formatBytes(bytes) {
 function niceStep(rough) {
   const power = 10 ** Math.floor(Math.log10(rough));
   const unit = rough / power;
-  return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * power;
+  // Capped for a range near the largest number there is.
+  return Math.min(Number.MAX_VALUE, (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * power);
 }
 
 /**
@@ -155,6 +156,64 @@ export function tickValues(low, high, step, closed = true) {
   return ticks;
 }
 
+const float64 = new Float64Array(1);
+const bits64 = new BigUint64Array(float64.buffer);
+
+/** The next number above `x` that a double can hold. */
+function nextUp(x) {
+  if (!(x < Infinity)) return x;
+  if (x === 0) return Number.MIN_VALUE;
+  float64[0] = x;
+  bits64[0] += x > 0 ? 1n : -1n;
+  return float64[0];
+}
+
+const nextDown = (x) => -nextUp(-x);
+
+/**
+ * `[low, high]` widened on each side by `share` of its height, and finite for
+ * any finite input. The height of a range of finite numbers can overflow
+ * (-1e308 to 1e308), so it is taken from the halves, and the result is kept
+ * inside what a double holds.
+ */
+export function padRange(low, high, share) {
+  const pad = (high / 2 - low / 2) * (2 * share);
+  return [Math.max(-Number.MAX_VALUE, low - pad), Math.min(Number.MAX_VALUE, high + pad)];
+}
+
+/**
+ * How close, in samples, a raw column edge of a step comes to a sample. The
+ * edges lie at `k * samples - 1/3`. For columns of p / 2^q samples (the raw
+ * steps: 48, 32, … 1.5, 1, 0.75, … 1/32) that is never closer than a third of
+ * 1 / 2^q; for any other width (the raw whole-series step) it can be anything.
+ */
+function edgeMargin(samples) {
+  let scaled = samples;
+  for (let q = 0; q <= 12; q++) {
+    if (Math.abs(scaled - Math.round(scaled)) <= 1e-9 * scaled) return 1 / (3 * 2 ** q);
+    scaled *= 2;
+  }
+  return 0;
+}
+
+/** A range around one value, for a series that never leaves it. */
+function flatRange(value) {
+  const pad = Math.abs(value) * 0.01 || 1;
+  return [Math.max(-Number.MAX_VALUE, value - pad), Math.min(Number.MAX_VALUE, value + pad)];
+}
+
+/**
+ * How a value maps to a pixel row on a scale from `high` (row 0) to `low`
+ * (row `rows - 1`): `Math.round((top - value * by) * perUnit)`. Where the
+ * height of the scale would overflow, both ends and every value are halved
+ * first, which is exact; otherwise `by` is 1 and nothing changes.
+ */
+function rowScale(low, high, rows) {
+  const by = Number.isFinite(high - low) ? 1 : 0.5;
+  const top = high * by;
+  return { by, top, perUnit: high > low ? (rows - 1) / (top - low * by) : 0 };
+}
+
 /**
  * Why a promise of the viewer was rejected without a failure of its own: the
  * source it was waiting for was replaced by another `open()` or `generate()`,
@@ -169,6 +228,15 @@ export class ViewerSupersededError extends Error {
 }
 
 function formatTick(value, step) {
+  if (Math.abs(step) >= 1e15) {
+    // Past the units the compact form has names for: 5e307, not 300 digits.
+    if (value === 0) return "0";
+    const digits = Math.min(6, Math.max(0, Math.ceil(Math.log10(Math.abs(value / step)) + 1e-9)));
+    return value
+      .toExponential(digits)
+      .replace(/\.?0+e/u, "e")
+      .replace("e+", "e");
+  }
   if (Math.abs(step) >= 1000) return compact.format(value);
   const decimals = Math.min(12, Math.max(0, -Math.floor(Math.log10(step) + 1e-9)));
   return value.toLocaleString("en-US", {
@@ -222,6 +290,8 @@ function buildLadder(header, span) {
   const spacing = uniform ? header.x.step : span / Math.max(1, header.count - 1) || 1;
   const ladder = header.levels.map((level, index) => ({
     colX: level.bucket * scale,
+    // The bucket as the file counts it: samples (uniform) or x units.
+    bucket: level.bucket,
     level: index,
     m: 1,
   }));
@@ -237,18 +307,29 @@ function buildLadder(header, span) {
 
 /**
  * The aligned step for the whole-series view: the stored level and the number
- * of its buckets per column that cover `need` (x per column) most tightly.
- * Among the choices that fill FIT_FILL of the width it is the one with the
- * fewest buckets per column, which is the cheapest to read; if none does, the
- * fullest. `steps` are ladder entries; `null` when no level can cover it.
+ * `m` of its buckets per column that hold the series in `width` columns most
+ * tightly. Among the choices that fill FIT_FILL of the width it is the one
+ * with the fewest buckets per column, which is the cheapest to read; if none
+ * does, the fullest. `null` when no level can hold the series.
+ *
+ * `span` and `last` are in the unit of `step.bucket` (samples for an evenly
+ * sampled file, x for one with its own x values): the length of the series
+ * and how far its last point lies from its first. The last point must fall in
+ * one of the `width` columns, so the group of `m` buckets that holds it must
+ * be numbered below `width`. A series whose last point sits exactly on a
+ * bucket edge (x = 0…64,000 on buckets of 125 in 512 columns) needs that
+ * check: its length fits, and its last point is one bucket too far.
  */
-export function fitStep(steps, need) {
+export function fitStep(steps, span, last, width) {
+  const need = span / width;
   let best = null;
   for (const step of steps) {
     if (step.level < 0) continue;
-    const m = Math.max(1, Math.ceil(need / step.colX - 1e-9));
+    let m = Math.max(1, Math.ceil(need / step.bucket - 1e-9));
+    const lastBucket = Math.floor(last / step.bucket);
+    while (m <= FIT_MAX_BUCKETS && Math.floor(lastBucket / m) >= width) m++;
     if (m > FIT_MAX_BUCKETS) continue;
-    const fill = need / (m * step.colX);
+    const fill = Math.min(1, need / (m * step.bucket));
     const good = fill >= FIT_FILL;
     const better =
       best === null ||
@@ -257,7 +338,7 @@ export function fitStep(steps, need) {
         : good
           ? m < best.m || (m === best.m && fill > best.fill)
           : fill > best.fill);
-    if (better) best = { step, m, fill, good };
+    if (better) best = { step, m, fill, good, columns: Math.floor(lastBucket / m) + 1 };
   }
   return best;
 }
@@ -304,21 +385,21 @@ function connect(top, bot, p, a, j, b) {
  */
 export function rasterColumns(columns, width, rows, yLow, yHigh, top, bot) {
   const { first, last, min, max, count } = columns;
-  const k = yHigh > yLow ? (rows - 1) / (yHigh - yLow) : 0;
+  const { by, top: topY, perUnit: k } = rowScale(yLow, yHigh, rows);
   top.fill(EMPTY_TOP, 0, width);
   bot.fill(-1, 0, width);
   let previous = -1;
   let previousRow = 0;
   for (let c = 0; c < width; c++) {
     if (!(count[c] > 0)) continue;
-    const high = Math.round((yHigh - max[c]) * k);
-    const low = Math.round((yHigh - min[c]) * k);
+    const high = Math.round((topY - max[c] * by) * k);
+    const low = Math.round((topY - min[c] * by) * k);
     if (high < top[c]) top[c] = high;
     if (low > bot[c]) bot[c] = low;
     if (previous >= 0)
-      connect(top, bot, previous, previousRow, c, Math.round((yHigh - first[c]) * k));
+      connect(top, bot, previous, previousRow, c, Math.round((topY - first[c] * by) * k));
     previous = c;
-    previousRow = Math.round((yHigh - last[c]) * k);
+    previousRow = Math.round((topY - last[c] * by) * k);
   }
 }
 
@@ -349,7 +430,10 @@ class Viewer {
     this.chartfile = { ChartFile, blobSource, bufferSource, buildChartFile, httpSource };
     /** @type {ChartFile | null} */
     this.chart = null;
-    /** Milliseconds from navigation start to the first exact whole-series paint. */
+    /**
+     * Milliseconds from navigation start to the first exact whole-series
+     * paint; null until there has been one.
+     */
     this.firstPaintMs = null;
     this.columns = 0;
     this.rows = 0;
@@ -401,7 +485,7 @@ class Viewer {
 
     this._build();
     this.refreshTheme();
-    /** Resolves after the first exact whole-series paint of the initial source. */
+    /** Resolves after the first paint of the initial source's data: see `open`. */
     this.ready = options.source ? this.open(options.source) : Promise.resolve();
     this.ready.catch(() => {});
   }
@@ -411,10 +495,13 @@ class Viewer {
   /**
    * Open a chart file: `{ url }` (HTTP range requests), `{ file }` (a `File` or
    * `Blob`), `{ bytes }` (an `ArrayBuffer` or `Uint8Array`) or `{ chart }` (an
-   * open `ChartFile`). Resolves after the first exact whole-series paint of
-   * this source (at once for a file with no points), rejects with the error
-   * that stopped it from opening, and rejects with a `ViewerSupersededError`
-   * when another source is opened or the viewer is destroyed first.
+   * open `ChartFile`). Resolves after the first paint of this source's data:
+   * the reader's answer for the viewport on screen, which is the whole series
+   * unless the user zoomed or panned while the file was opening (at once for a
+   * file with no points). Rejects with the error that stopped the file from
+   * opening or its first viewport from being read, and with a
+   * `ViewerSupersededError` when another source is opened or the viewer is
+   * destroyed first.
    */
   async open(source) {
     if (this._destroyed) throw new ViewerSupersededError("the viewer was destroyed");
@@ -427,6 +514,12 @@ class Viewer {
     this._tiles = [];
     this._overview = null;
     this._firstPaintPending = true;
+    // Nothing of the previous source is on show any more.
+    this._zi = 0;
+    this._k0 = 0;
+    this._shown = { exact: false, mode: "", points: 0 };
+    this._last = { answerMs: null, requests: 0, bytes: 0, cached: false };
+    this._failed = false;
     this._label = source.label ?? source.file?.name ?? source.url ?? "";
     this._message("Opening…");
     this._invalidate();
@@ -510,14 +603,14 @@ class Viewer {
 
   /** Show the whole series. */
   reset() {
-    if (!this.chart) return;
+    if (!this._entered) return;
     const fit = this._fit();
     this._setView(fit.zi, fit.k0);
   }
 
   /** Zoom by ladder steps (positive zooms in) around a device-pixel column. */
   zoom(steps, column = Math.floor(this.columns / 2)) {
-    if (!this.chart || steps === 0) return;
+    if (!this._entered || steps === 0) return;
     const zi = Math.min(this._ladder.length - 1, Math.max(this._fitZi, this._zi + steps));
     if (zi === this._zi) return;
     const from = this._ladder[this._zi];
@@ -527,7 +620,7 @@ class Viewer {
 
   /** Pan by whole device-pixel columns (positive moves later in the series). */
   pan(columns) {
-    if (!this.chart || columns === 0) return;
+    if (!this._entered || columns === 0) return;
     this._setView(this._zi, this._k0 + Math.round(columns));
   }
 
@@ -550,7 +643,9 @@ class Viewer {
   /** What the HUD shows, as data. */
   get stats() {
     const chart = this.chart;
-    const view = chart ? this._interval() : null;
+    // Entered: a file with points is laid out at the current width.
+    const entered = chart !== null && this._entered;
+    const view = entered ? this._interval() : null;
     return {
       columns: this.columns,
       pointsInView: this._shown.points,
@@ -558,10 +653,13 @@ class Viewer {
       mode: this._shown.mode,
       // Buckets of the level in each column: 1 on an ordinary step, more on
       // the whole-series step when that fills the width better.
-      bucketsPerColumn: this._ladder[this._zi]?.m ?? 1,
+      bucketsPerColumn: entered ? this._ladder[this._zi].m : 1,
       exact: this._shown.exact,
-      pending: this._awaiting !== null,
-      level: chart ? this._ladder[this._zi].level : null,
+      // An exact answer is on its way, or will be asked for at the first layout.
+      pending: this._awaiting !== null || (chart !== null && chart.count > 0 && !this._entered),
+      // The window on screen could not be read; another move asks again.
+      failed: this._failed === true,
+      level: entered ? this._ladder[this._zi].level : null,
       xMin: view?.xMin ?? null,
       xMax: view?.xMax ?? null,
       answerMs: this._last.answerMs,
@@ -611,7 +709,9 @@ class Viewer {
    * `approximateMs`, and never counted as time to an exact picture.
    */
   runTrace(seed = 1, steps = 600, options = {}) {
-    if (!this.chart) return Promise.reject(new Error("open a file before running a trace"));
+    if (!this._entered) {
+      return Promise.reject(new Error("open a file that holds points before running a trace"));
+    }
     if (this._trace) return Promise.reject(new Error("a trace is already running"));
     return new Promise((done, fail) => {
       this.reset();
@@ -740,7 +840,7 @@ class Viewer {
     canvas.addEventListener(
       "wheel",
       (event) => {
-        if (!this.chart) return;
+        if (!this._entered) return;
         event.preventDefault();
         const unit = event.deltaMode === 1 ? 33 : event.deltaMode === 2 ? 300 : 1;
         if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
@@ -757,7 +857,7 @@ class Viewer {
     );
 
     canvas.addEventListener("pointerdown", (event) => {
-      if (!this.chart || (event.pointerType === "mouse" && event.button !== 0)) return;
+      if (!this._entered || (event.pointerType === "mouse" && event.button !== 0)) return;
       canvas.setPointerCapture(event.pointerId);
       this._pointers.set(event.pointerId, event.clientX);
       this._beginGesture();
@@ -789,7 +889,7 @@ class Viewer {
     canvas.addEventListener("dblclick", () => this.reset());
 
     canvas.addEventListener("keydown", (event) => {
-      if (!this.chart || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (!this._entered || event.ctrlKey || event.metaKey || event.altKey) return;
       const page = event.shiftKey ? 0.5 : 0.1;
       const key = event.key;
       if (key === "ArrowLeft") this.pan(-Math.max(1, Math.round(this.columns * page)));
@@ -834,7 +934,7 @@ class Viewer {
       this._setView(this._zi, Math.round(centre / colX - this.columns / 2));
     };
     canvas.addEventListener("pointerdown", (event) => {
-      if (!this.chart) return;
+      if (!this._entered) return;
       canvas.setPointerCapture(event.pointerId);
       const fit = this._fit();
       const box = canvas.getBoundingClientRect();
@@ -915,6 +1015,13 @@ class Viewer {
     this._base = buildLadder(header, this._span);
     this._ladder = this._base;
     this._fitSteps = new Map();
+    // How far apart the numbers x can hold are at the far end of the series,
+    // in samples: 2.4e-5 for 100 Hz at epoch seconds, 2 at 1e16 with a step
+    // of 1. Raw viewports are rounded by about this much: see _gridless.
+    const far = this._uniform
+      ? Math.max(Math.abs(header.x.start), Math.abs(header.x.start + this._span))
+      : 0;
+    this._xSpacing = this._uniform ? (nextUp(far) - far) / header.x.step : 0;
     this._time = timeAxisOf(header.meta);
     if (this._title) {
       const name = header.meta?.name ?? this._label;
@@ -924,8 +1031,13 @@ class Viewer {
     this._message(chart.count === 0 ? "This file holds no points." : "");
     this._emit("open", { chart, header, label: this._label });
     if (chart.count === 0) {
+      // Nothing to wait for and nothing to navigate: the file is shown, as an
+      // empty chart, the moment it is open.
       this._firstPaintPending = false;
+      this._shown = { exact: true, mode: "", points: 0 };
       for (const waiter of this._firstPaintWaiters.splice(0)) waiter.done();
+      this._invalidate();
+      return;
     }
     if (this.columns > 0) this._enter();
   }
@@ -951,12 +1063,15 @@ class Viewer {
    */
   _layout() {
     const width = this.columns;
-    const need = (this._span / width) * (this._uniform ? 1 : 1 + 1e-12);
     const count = this.chart.count;
     let fit = null;
+    let used = width;
     if (count > 64 * width) {
+      // In the unit of the buckets: samples, or x for a file with its own.
+      const best = this._uniform
+        ? fitStep(this._base, count, count - 1, width)
+        : fitStep(this._base, this._span, this._span, width);
       // A short series that no level fits well is read raw instead.
-      const best = fitStep(this._base, need);
       if (best && (best.good || count > FIT_RAW_POINTS * width)) {
         const key = `${best.step.level}:${best.m}`;
         fit = best.m === 1 ? best.step : this._fitSteps.get(key);
@@ -964,12 +1079,13 @@ class Viewer {
           fit = { colX: best.m * best.step.colX, level: best.step.level, m: best.m };
           this._fitSteps.set(key, fit);
         }
+        used = best.columns;
       }
     }
     if (!fit) {
       const key = `raw:${width}`;
       fit = this._fitSteps.get(key) ?? {
-        colX: need * (1 + 1e-9),
+        colX: (this._span / width) * (1 + 1e-9),
         level: -1,
         m: 1,
         rawLimit: count,
@@ -980,7 +1096,6 @@ class Viewer {
     for (const entry of this._base) {
       if (entry !== fit && entry.colX <= fit.colX / 1.2) this._ladder.push(entry);
     }
-    const used = Math.ceil(this._span / fit.colX - 1e-9);
     this._fitView = { zi: 0, k0: -Math.floor(Math.max(0, width - used) / 2) };
     this._fitZi = 0;
 
@@ -1006,6 +1121,9 @@ class Viewer {
   }
 
   _setView(zi, k0, force = false) {
+    // Before the first layout, and for a file with no points, there is no
+    // view to set and no answer that could end the wait for one.
+    if (!this._entered) return;
     const colX = this._ladder[zi].colX;
     const half = Math.floor(this.columns / 2);
     const most = Math.max(-half, Math.ceil(this._span / colX) - (this.columns - half));
@@ -1064,17 +1182,42 @@ class Viewer {
       // Raw columns. A third of a sample to the left keeps every column edge
       // clear of a sample index, so rounding in x cannot move a point between
       // columns and the grid stays the same wherever the answer starts.
-      return {
-        xMin: start + (k0 * samples - 1 / 3) * step,
-        xMax: start + ((k0 + width) * samples - 1 / 3) * step,
-        width,
-      };
+      const low = k0 * samples - 1 / 3;
+      const high = (k0 + width) * samples - 1 / 3;
+      let xMin = start + low * step;
+      let xMax = start + high * step;
+      // That holds while x can express a third of a sample. At a large origin
+      // it cannot, and the bounds round: [1e16 - 1/3, 1e16 + 2.67) becomes
+      // [1e16, 1e16 + 2), which would leave the third sample out. The reader
+      // turns the bounds back into sample numbers (as below); they are moved
+      // outwards, one representable number at a time, until that takes in
+      // every sample the window is meant to hold.
+      const count = this.chart.count;
+      const first = Math.min(count, Math.max(0, Math.ceil(low)));
+      const end = Math.min(count, Math.max(0, Math.ceil(high)));
+      if (end > first) {
+        const firstRead = () => Math.ceil((xMin - start) / step);
+        const endRead = () =>
+          Math.ceil((xMin - start) / step + width * ((xMax - xMin) / step / width));
+        for (let i = 0; i < 64 && firstRead() > first; i++) xMin = nextDown(xMin);
+        for (let i = 0; i < 64 && endRead() < end; i++) xMax = nextUp(xMax);
+      }
+      if (!(xMax > xMin)) xMax = nextUp(xMin);
+      return { xMin, xMax, width };
     }
     const viewport = {
       xMin: this._origin + k0 * entry.colX,
       xMax: this._origin + (k0 + width) * entry.colX,
       width,
     };
+    if (entry.rawLimit !== undefined) {
+      // The raw whole-series step: the bounds must take in the last point,
+      // which rounding at a large origin can leave on the open right edge.
+      viewport.xMin = Math.min(viewport.xMin, this.chart.xMin);
+      for (let i = 0; i < 64 && !(viewport.xMax > this.chart.xMax); i++) {
+        viewport.xMax = nextUp(viewport.xMax);
+      }
+    }
     if (entry.level >= 0) {
       viewport.aligned = {
         level: entry.level,
@@ -1119,9 +1262,21 @@ class Viewer {
    * viewport's own edges, so two answers do not share a column grid to the
    * last bit. Such a step is only ever shown from an answer for exactly the
    * window, never from a wider or a neighbouring one.
+   *
+   * An evenly sampled file has one grid per raw step for as long as rounding
+   * cannot carry a column edge across a sample. The bounds of a viewport and
+   * the column width the reader derives from them are each rounded to what x
+   * can hold, up to one and a half spacings of x between them; a step whose
+   * nearest edge is closer to a sample than twice that is treated the same
+   * way. That is every raw step at an origin like 1e16, and only the deepest
+   * ones (columns of a sixteenth of a sample) for 48 kHz at epoch seconds.
    */
   _gridless(zi) {
-    return !this._uniform && this._ladder[zi].level < 0;
+    const entry = this._ladder[zi];
+    if (entry.level >= 0) return false;
+    if (!this._uniform) return true;
+    entry.margin ??= edgeMargin(entry.colX / this.chart.header.x.step);
+    return 3 * this._xSpacing >= entry.margin;
   }
 
   /** The tiles of a step that may be cut and joined to cover `[from, to)`. */
@@ -1338,7 +1493,7 @@ class Viewer {
    * (unless prefetching is off), and the whole-series picture for the strip.
    */
   _prefetch() {
-    if (!this.chart || this._awaiting !== null) return;
+    if (!this._entered || this._awaiting !== null) return;
     const { _zi: zi, _k0: k0, columns } = this;
     const centre = (k0 + columns / 2) * this._ladder[zi].colX;
     for (const next of this._prefetchOn ? [zi + 1, zi - 1] : []) {
@@ -1380,7 +1535,7 @@ class Viewer {
       this._top = new Int32Array(width);
       this._bot = new Int32Array(width);
     }
-    if (this.chart && widthChanged) {
+    if (this.chart && this.chart.count > 0 && widthChanged) {
       // Tiles are in file columns, not window columns, so they survive a
       // resize; only the whole-series step depends on the width.
       if (wasFit) this._enter();
@@ -1421,8 +1576,9 @@ class Viewer {
     const trace = this._trace;
     if (trace) trace.before(started);
     this._applyWheel();
-    const moved = this._viewSeq !== this._frameViewSeq;
-    if (moved && this.chart) {
+    // A move asked of the previous file is not one of this file's.
+    const moved = this._entered && this._viewSeq !== this._frameViewSeq;
+    if (moved) {
       this._frameViewSeq = this._viewSeq;
       this._ensure();
       if (timestamp - this._lastMoveTs < 120) {
@@ -1568,7 +1724,11 @@ class Viewer {
     context.fillStyle = colors.bg;
     context.fillRect(0, 0, width, height);
     const chart = this.chart;
-    if (!chart || !this._entered || chart.count === 0) return;
+    if (!chart || !this._entered) {
+      // Nothing to draw: no file, one not laid out yet, or one with no points.
+      this._drawOverview();
+      return;
+    }
 
     const hit = this._assemble();
     const columns = hit ? hit.columns : this._compose();
@@ -1591,22 +1751,19 @@ class Viewer {
         high = b;
       }
     }
-    if (!(high > low)) {
-      const pad = Math.abs(low) * 0.01 || 1;
-      low -= pad;
-      high += pad;
-    }
-    const margin = (high - low) * 0.06;
-    low -= margin;
-    high += margin;
-    const k = (rows - 1) / (high - low);
+    if (!(high > low)) [low, high] = flatRange(low);
+    [low, high] = padRange(low, high, 0.06);
+    const { by, top: topY, perUnit: k } = rowScale(low, high, rows);
 
     // Grid.
     context.font = `${Math.round(11 * ratio)}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
-    const yStep = niceStep((high - low) / Math.max(2, Math.floor(rows / (56 * ratio))));
+    // Twice half the height: the height itself can overflow.
+    const yStep = niceStep(
+      ((high / 2 - low / 2) / Math.max(2, Math.floor(rows / (56 * ratio)))) * 2,
+    );
     const yTicks = [];
     for (const v of tickValues(low, high, yStep)) {
-      const row = Math.round((high - v) * k);
+      const row = Math.round((topY - v * by) * k);
       if (row < 0 || row >= rows) continue;
       yTicks.push([v, row]);
     }
@@ -1708,9 +1865,9 @@ class Viewer {
     if (!chart || !this._entered) return;
     const overview = this._overview;
     if (overview && overview.width === width) {
-      const pad = (chart.yMax - chart.yMin) * 0.04 || 1;
       const { yMin, yMax } = chart;
-      rasterColumns(overview.columns, width, rows, yMin - pad, yMax + pad, this._top, this._bot);
+      const [yLow, yHigh] = yMax > yMin ? padRange(yMin, yMax, 0.04) : flatRange(yMin);
+      rasterColumns(overview.columns, width, rows, yLow, yHigh, this._top, this._bot);
       context.fillStyle = colors.muted;
       paintRuns(context, this._top, this._bot, width, rows);
     }
@@ -1755,12 +1912,18 @@ class Viewer {
       exact,
     };
     this._trace?.answered(key, now, this._last);
-    const fit = this._fit();
-    if (this._firstPaintPending && this._zi === fit.zi && this._k0 === fit.k0) {
+    // A read that failed earlier is over: this answer is on the canvas.
+    if (this._errorShown) this._message("");
+    if (this._firstPaintPending) {
+      // The first paint of this source's data, whatever it shows: the whole
+      // series, unless the user had already moved somewhere else.
       this._firstPaintPending = false;
-      if (exact && this.firstPaintMs === null) this.firstPaintMs = now;
       this.openMs = now - this._openedAt;
       for (const waiter of this._firstPaintWaiters.splice(0)) waiter.done();
+    }
+    const fit = this._fit();
+    if (exact && this.firstPaintMs === null && this._zi === fit.zi && this._k0 === fit.k0) {
+      this.firstPaintMs = now;
     }
     clearTimeout(this._prefetchTimer);
     if (this._prefetchOn || !this._overview) {
@@ -1782,7 +1945,9 @@ class Viewer {
     };
     const time = this._time;
     let range;
-    if (time) {
+    if (stats.xMin === null) {
+      range = stats.totalPoints === 0 ? "no points" : "…";
+    } else if (time) {
       const a = time.epochMs + stats.xMin * time.unitMs;
       const b = time.epochMs + stats.xMax * time.unitMs;
       const fine = b - a < 20_000;
@@ -1792,16 +1957,20 @@ class Viewer {
       range = `x ${formatTick(stats.xMin, step)} → ${formatTick(stats.xMax, step)}`;
     }
     set(cells.range, range);
-    const badge = stats.pending
-      ? '<b class="vzc-badge vzc-wait">loading</b>'
-      : stats.exact
-        ? '<b class="vzc-badge">exact</b>'
-        : '<b class="vzc-badge vzc-approx">approximate</b>';
+    const badge = stats.failed
+      ? '<b class="vzc-badge vzc-approx">not read</b>'
+      : stats.pending
+        ? '<b class="vzc-badge vzc-wait">loading</b>'
+        : stats.totalPoints === 0
+          ? ""
+          : stats.exact
+            ? '<b class="vzc-badge">exact</b>'
+            : '<b class="vzc-badge vzc-approx">approximate</b>';
     set(
       cells.view,
       `<span>in view</span> ${integer.format(stats.pointsInView)} <span>of</span> ${integer.format(
         stats.totalPoints,
-      )} <span>points ·</span> ${stats.pending ? "" : `${stats.mode} `}${badge}`,
+      )} <span>points${stats.totalPoints === 0 ? "" : " ·"}</span> ${stats.pending || stats.failed ? "" : `${stats.mode} `}${badge}`,
     );
     set(
       cells.answer,
@@ -1837,6 +2006,7 @@ class Viewer {
 
   _message(text, isError = false) {
     const node = this._messageNode;
+    this._errorShown = isError && text !== "";
     node.textContent = text;
     node.hidden = text === "";
     node.classList.toggle("vzc-error", isError);
@@ -1847,6 +2017,8 @@ class Viewer {
     const text = error instanceof Error ? error.message : String(error);
     this._failed = true;
     this._message(`Could not read this file: ${text}`, true);
+    // One more frame, so that the panel says so for the window on screen.
+    this._invalidate();
     this._emit("error", error);
     this._trace?.abort(error);
     // Whoever waits for the first picture must hear that it will not come.

@@ -64,11 +64,13 @@ try {
   };
   writeResults(out, results);
 
+  // Rows whose windows could not all be fresh: too few places for the span.
+  const repeatedRows = report.views.filter((view) => view.distinctWindows !== undefined);
   const row = (cells) =>
     cells.map((cell, i) => String(cell).padStart([14, 12, 10, 13, 12, 8, 10, 13][i])).join("  ");
   console.log(
     `TimeSeriesSession.view in Chromium ${browser.version()}, ${flags.points.toLocaleString("en-US")} generated points (${flags.data}), ` +
-      `${report.widthCssPixels} px wide, ${report.samples} fresh viewports per row, ` +
+      `${report.widthCssPixels} px wide, ${report.samples} ${repeatedRows.length > 0 ? "viewports per row, fresh except where noted below" : "fresh viewports per row"}, ` +
       `load average ${machine.loadAverage1m} at start and ${results.machine.loadAverage1mAtEnd} at end` +
       (report.crossOriginIsolated ? "" : " (coarse clock: the page is not cross-origin isolated)"),
   );
@@ -96,6 +98,13 @@ try {
         view.indexOutputPoints,
         view.baselineOutputPoints,
       ]),
+    );
+  }
+  for (const view of repeatedRows) {
+    console.log(
+      `${view.visiblePoints.toLocaleString("en-US")} visible points: ${view.windows}; ` +
+        `asked without the flush it takes ${view.indexRepeatedMedianMs.toFixed(3)} ms ` +
+        `(p95 ${view.indexRepeatedP95Ms.toFixed(3)} ms)`,
     );
   }
   const all = report.views[report.views.length - 1];

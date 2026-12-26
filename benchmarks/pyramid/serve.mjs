@@ -20,8 +20,8 @@
 //
 // GET /__log returns the request log as JSON; GET /__log?reset=1 also clears it.
 
-import { createReadStream, statSync, writeFileSync } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { statSync, writeFileSync } from "node:fs";
+import { open, realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -341,17 +341,30 @@ export function createStaticServer(options = {}) {
     }
     // The file is opened by its real path, and only when that path is inside
     // the mount: a symbolic link must not lead out of what was mounted.
-    if (file && info?.isFile()) {
-      file = await confineToMount(file, found.mount.target);
-      info = file ? await stat(file).catch(() => null) : null;
-    }
+    if (file && info?.isFile()) file = await confineToMount(file, found.mount.target);
+    // Opened once: the size and the entity tag in the headers are read from
+    // the open file, and the body from the same one. A file replaced under
+    // its name while a response is on its way (a rebuild renamed over it)
+    // cannot put the new bytes under the old tag and length.
+    const handle = file && info?.isFile() ? await open(file, "r").catch(() => null) : null;
+    info = handle ? await handle.stat().catch(() => null) : null;
     const entry = { method: request.method, path, status: 404, range: null, bytes: 0, ms: 0 };
     entries.push(entry);
-    if (!file || !info?.isFile()) {
+    if (!handle || !info?.isFile()) {
+      await handle?.close();
       response.writeHead(404, cors).end("not found");
       return;
     }
+    try {
+      await send(request, response, handle, info, file, entry, started);
+    } finally {
+      // The stream closes the file when it ends; this is for every other way
+      // out (HEAD, an empty body, an error before the stream exists).
+      await handle.close().catch(() => {});
+    }
+  }
 
+  async function send(request, response, handle, info, file, entry, started) {
     const plan = planResponse(request.headers.range, info.size, {
       ...settings,
       etag: entityTag(info),
@@ -373,7 +386,7 @@ export function createStaticServer(options = {}) {
       return;
     }
 
-    const stream = createReadStream(file, {
+    const stream = handle.createReadStream({
       start: plan.start,
       end: plan.end,
       highWaterMark: settings.kbps > 0 ? 16 * 1024 : 256 * 1024,

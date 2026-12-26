@@ -111,6 +111,10 @@ def download(key, tries=6):
     raise SystemExit(f"giving up on {key}: {err}")
 
 
+def today():
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
 def write_json(path, value):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -316,14 +320,31 @@ def main():
 
     max_gap = int(args.max_gap_seconds * 1e9 / STEP_NS)
     day = dt.date.fromisoformat(state["nextDay"])
+    skipped = []  # missing days since the last day that had data; saved only once data resumes
     while state["cursor"] < args.samples:
         key = object_key(args.network, args.station, args.location, args.channel, day)
+        progress = f"{state['cursor']:,} of {args.samples:,} samples are written and kept"
+        if day > today():
+            raise SystemExit(f"{day} has not happened yet: {progress}; run again later to continue")
         body = download(key)
         if body is None:
             if state["t0ns"] is None:
                 raise SystemExit(f"no object {key}: nothing to start from")
-            print(f"{day} missing ({key})")
-            state["missingDays"].append(day.isoformat())
+            # The recording cannot resume before the next midnight. If that is already further
+            # away than the gap limit, no later day can be accepted either: stop asking.
+            midnight = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), dt.timezone.utc)
+            silent = (int(midnight.timestamp()) * 10**9 - state["t0ns"]) // STEP_NS - state["cursor"]
+            if silent > max_gap:
+                raise SystemExit(
+                    f"no object {key}: the recording is silent for at least {silent:,} samples after index "
+                    f"{state['cursor']:,}, more than --max-gap-seconds allows. {progress}. If the recording "
+                    "ends here it is shorter than --samples; if the day is only late, run again later; to fill "
+                    "a longer gap, run again with a larger --max-gap-seconds."
+                )
+            print(f"{day} missing ({key})", flush=True)
+            skipped.append(day.isoformat())
+            day += dt.timedelta(days=1)
+            continue  # nothing is saved for a missing day: a restart asks for it again
         else:
             stream = obspy.read(io.BytesIO(body), format="MSEED")
             stream.sort(["starttime"])
@@ -355,6 +376,8 @@ def main():
                     data = data[drop:]
                 emit(data)
             state["sources"].append(key)
+            state["missingDays"] += skipped
+            skipped = []
         day += dt.timedelta(days=1)
         state["nextDay"] = day.isoformat()
         out.flush()

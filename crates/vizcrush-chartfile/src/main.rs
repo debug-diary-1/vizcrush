@@ -13,7 +13,7 @@ use vizcrush_chartfile::scratch::PrivateDir;
 use vizcrush_chartfile::verify::{verify, VerifyOptions};
 use vizcrush_chartfile::{
     build_explicit, build_uniform, Aligned, BuildOptions, BuildSummary, Dtype, Error, Reader,
-    SeekSource, View,
+    SeekSource, Source, View,
 };
 
 const USAGE: &str = "\
@@ -21,9 +21,10 @@ vzc: build, inspect, query and verify .vzc chart files
 
 USAGE
   vzc build --y <raw file> --dtype <i16|i32|f32|f64> (--start <num> --step <num> | --x <raw f64 file>)
-            [--base 64] [--meta key=value ...] [--temp-dir <dir>] -o <out.vzc>
+            [--base 64] [--meta key=value ...] [--temp-dir <dir>] [--verify] -o <out.vzc>
   vzc build --csv <file> --y-col <N> [--x-col <N>] [--start <num> --step <num>] [--dtype f64]
-            [--has-header] [--base 64] [--meta key=value ...] [--temp-dir <dir>] -o <out.vzc>
+            [--has-header] [--base 64] [--meta key=value ...] [--temp-dir <dir>] [--verify]
+            -o <out.vzc>
   vzc info <file.vzc>
   vzc snap <file.vzc> --x-min <A> --x-max <B> --width <W>
   vzc query <file.vzc> --x-min <A> --x-max <B> --width <W> [--raw-limit <N>]
@@ -33,9 +34,12 @@ USAGE
 
 Raw files are headerless little-endian arrays. CSV columns are numbered from 0.
 --level is an index into the header's \"levels\" (0 is the coarsest).
+build writes a new file and renames it over the output when it is complete;
+--verify also checks the new file first and keeps the old one if it fails.
 Exit status: 0 success, 1 failure, 2 usage error.";
 
 /// A failed command: a usage error (exit 2) or a runtime failure (exit 1).
+#[derive(Debug)]
 enum Failure {
     Usage(String),
     Run(String),
@@ -295,74 +299,170 @@ fn refuse_overwriting_input(out: &Path, option: &str, input: &Path) -> Result<()
 /// The chart being written. It goes to a new file next to its destination
 /// and is renamed into place once complete, so a failed build neither
 /// leaves half a chart behind nor damages a file that was already there.
-/// A destination that exists and is not a regular file (a device, a pipe,
-/// a symbolic link) is written in place instead, as is one in a directory
-/// that does not allow creating files.
+///
+/// - No file, or a regular file, at the destination: staged beside it. If
+///   the staging file cannot be created the build stops; the destination is
+///   never written in place.
+/// - A symbolic link: staged beside the file the link names and renamed
+///   onto that file, so the link stays. The file must exist.
+/// - A device, a pipe or another special file (also behind a link, such as
+///   `/dev/stdout`): written in place, because there is nothing to rename
+///   onto and nothing to lose.
 struct Output {
     file: File,
+    /// The staging file, when the chart is staged.
     temp: Option<PathBuf>,
-    dest: PathBuf,
+    /// The file the staging file is renamed onto.
+    target: PathBuf,
+}
+
+/// Staging names tried beside a destination before giving up.
+const STAGE_ATTEMPTS: u32 = 64;
+
+/// Create `path` for the chart: exclusively (never an existing file, never
+/// through a link) and, when it will replace a file, with that file's
+/// permission bits from the first moment, so that a chart nobody else may
+/// read is not readable while it is written.
+fn create_staging_file(path: &Path, replaces: Option<&fs::Metadata>) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(existing) = replaces {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(existing.permissions().mode() & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = replaces;
+    options.open(path)
+}
+
+/// Create a staging file beside `target`, which it will replace.
+fn stage(target: &Path, replaces: Option<&fs::Metadata>) -> io::Result<(File, PathBuf)> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::other("the path has no file name"))?;
+    let dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    for attempt in 0..STAGE_ATTEMPTS {
+        let mut temp_name = OsString::from(".");
+        temp_name.push(name);
+        temp_name.push(format!(".tmp-{}-{attempt}", std::process::id()));
+        let temp = dir.join(temp_name);
+        match create_staging_file(&temp, replaces) {
+            Ok(file) => {
+                // The creation mode is cut down by the umask and carries no
+                // special bits: now give the file exactly the permissions
+                // of the one it replaces. It can only have been narrower.
+                if let Some(existing) = replaces {
+                    let _ = fs::set_permissions(&temp, existing.permissions());
+                }
+                return Ok((file, temp));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "every temporary name beside it is taken",
+    ))
 }
 
 impl Output {
     fn create(dest: &Path) -> Result<Output, Failure> {
-        let cannot = |e: io::Error| Failure::Run(format!("cannot create {}: {e}", dest.display()));
-        let in_place =
-            matches!(fs::symlink_metadata(dest), Ok(meta) if !meta.file_type().is_file());
-        if let (false, Some(name)) = (in_place, dest.file_name()) {
-            let dir = match dest.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                _ => Path::new("."),
-            };
-            for attempt in 0..64 {
-                let mut temp_name = OsString::from(".");
-                temp_name.push(name);
-                temp_name.push(format!(".tmp-{}-{attempt}", std::process::id()));
-                let temp = dir.join(temp_name);
-                // create_new: never an existing file, never through a link.
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temp)
-                {
-                    Ok(file) => {
-                        // Replacing a file keeps its permissions.
-                        if let Ok(existing) = fs::metadata(dest) {
-                            let _ = fs::set_permissions(&temp, existing.permissions());
-                        }
-                        return Ok(Output {
-                            file,
-                            temp: Some(temp),
-                            dest: dest.to_path_buf(),
-                        });
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
-                    Err(e) => return Err(cannot(e)),
+        let cannot = |why: String| Failure::Run(format!("cannot create {}: {why}", dest.display()));
+        let in_place = || -> Result<Output, Failure> {
+            Ok(Output {
+                file: File::create(dest).map_err(|e| cannot(e.to_string()))?,
+                temp: None,
+                target: dest.to_path_buf(),
+            })
+        };
+        // What is at the destination decides where the chart is written.
+        let (target, replaces) = match fs::symlink_metadata(dest) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (dest.to_path_buf(), None),
+            Err(e) => return Err(cannot(e.to_string())),
+            Ok(meta) if meta.file_type().is_file() => (dest.to_path_buf(), Some(meta)),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let named = fs::metadata(dest).map_err(|e| {
+                    cannot(format!(
+                        "it is a symbolic link and the file it names cannot be used ({e})"
+                    ))
+                })?;
+                if named.is_dir() {
+                    return Err(cannot("it names a directory".to_string()));
                 }
+                if !named.is_file() {
+                    return in_place();
+                }
+                let target = fs::canonicalize(dest)
+                    .map_err(|e| cannot(format!("the symbolic link cannot be resolved ({e})")))?;
+                (target, Some(named))
             }
+            Ok(meta) if meta.is_dir() => return Err(cannot("it is a directory".to_string())),
+            Ok(_) => return in_place(),
+        };
+        match stage(&target, replaces.as_ref()) {
+            Ok((file, temp)) => Ok(Output {
+                file,
+                temp: Some(temp),
+                target,
+            }),
+            // No falling back to writing in place: that would truncate the
+            // chart that is there before the new one is known to be good.
+            Err(e) => Err(Failure::Run(format!(
+                "cannot create a temporary file beside {}: {e}{}",
+                target.display(),
+                if replaces.is_some() {
+                    "; the existing file was left as it was"
+                } else {
+                    ""
+                }
+            ))),
         }
-        Ok(Output {
-            file: File::create(dest).map_err(cannot)?,
-            temp: None,
-            dest: dest.to_path_buf(),
-        })
     }
 
-    /// The chart is complete: put it in place.
-    fn commit(mut self) -> Result<(), Failure> {
+    /// The chart is written: check it if asked, then put it in place.
+    fn finish(mut self, check: Option<&VerifyOptions>) -> Result<(), Failure> {
+        if let Some(options) = check {
+            let staged = match &self.temp {
+                Some(temp) => temp.clone(),
+                None => return Err(Failure::Run(NOT_STAGED.to_string())),
+            };
+            let file = File::open(&staged)
+                .map_err(|e| Failure::Run(format!("cannot read the new chart back: {e}")))?;
+            let label = format!("{} (not yet in place)", self.target.display());
+            let outcome = Reader::open(SeekSource(file))
+                .map_err(Failure::from)
+                .and_then(|mut reader| checked(&mut reader, options, &label));
+            if let Err(failure) = outcome {
+                let why = match failure {
+                    Failure::Usage(message) | Failure::Run(message) => message,
+                };
+                // Dropping `self` removes the staging file.
+                return Err(Failure::Run(format!(
+                    "the new chart did not verify ({why}); {} was left as it was",
+                    self.target.display()
+                )));
+            }
+        }
         if let Some(temp) = self.temp.take() {
-            if let Err(e) = fs::rename(&temp, &self.dest) {
+            if let Err(e) = fs::rename(&temp, &self.target) {
                 let _ = fs::remove_file(&temp);
                 return Err(Failure::Run(format!(
                     "cannot move the finished chart to {}: {e}",
-                    self.dest.display()
+                    self.target.display()
                 )));
             }
         }
         Ok(())
     }
 }
+
+const NOT_STAGED: &str =
+    "--verify needs an output that is a regular file: a device or a pipe cannot be read back";
 
 impl Drop for Output {
     fn drop(&mut self) {
@@ -390,7 +490,7 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
             "--x-col",
             "--y-col",
         ],
-        &["--has-header"],
+        &["--has-header", "--verify"],
     )?;
     if !args.positional.is_empty() {
         return usage(format!("unexpected argument {:?}", args.positional[0]));
@@ -496,6 +596,14 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
         None => None,
     };
     let mut out = Output::create(&out_path)?;
+    // --verify re-reads the finished chart before it replaces anything.
+    let check = args.has("--verify").then(|| VerifyOptions {
+        ladder_base: Some(options.base),
+        ..VerifyOptions::default()
+    });
+    if check.is_some() && out.temp.is_none() {
+        return usage(NOT_STAGED);
+    }
     let summary = match (&mut x_file, uniform) {
         (Some(x_file), _) => build_explicit(x_file, &mut y_file, dtype, &options, &mut out.file)?,
         (None, Some((start, step))) => {
@@ -505,7 +613,7 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
             return usage("give either --x (explicit x) or --start and --step (uniform x)")
         }
     };
-    out.commit()?;
+    out.finish(check.as_ref())?;
     drop(scratch);
     report_build(&summary, &out_path, began.elapsed().as_secs_f64());
     Ok(())
@@ -691,10 +799,21 @@ fn cmd_verify(raw: &[String]) -> Result<(), Failure> {
         options.ladder_base = Some(base);
     }
     let mut reader = open_reader(path)?;
+    checked(&mut reader, &options, path)?;
+    emit("ok\n")
+}
+
+/// Run `verify`, print what it did and every mismatch to stderr, and fail
+/// if there was one.
+fn checked<S: Source>(
+    reader: &mut Reader<S>,
+    options: &VerifyOptions,
+    label: &str,
+) -> Result<(), Failure> {
     let began = Instant::now();
-    let report = verify(&mut reader, &options)?;
+    let report = verify(reader, options)?;
     eprintln!(
-        "{path}: {} points, {} levels, {} records re-derived; viewports checked: {} aligned, {} raw, {} approximate ({:.1} s)",
+        "{label}: {} points, {} levels, {} records re-derived; viewports checked: {} aligned, {} raw, {} approximate ({:.1} s)",
         report.points,
         report.levels,
         report.records,
@@ -704,7 +823,7 @@ fn cmd_verify(raw: &[String]) -> Result<(), Failure> {
         began.elapsed().as_secs_f64()
     );
     if report.ok() {
-        emit("ok\n")
+        Ok(())
     } else {
         for problem in &report.problems {
             eprintln!("MISMATCH {problem}");
@@ -782,4 +901,172 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A small valid chart: `count` samples at x = 0, 1, 2, …
+    fn chart(count: i32) -> Vec<u8> {
+        let y: Vec<u8> = (0..count)
+            .flat_map(|v| (v * 3 % 17).to_le_bytes())
+            .collect();
+        let mut out = Vec::new();
+        build_uniform(
+            &mut Cursor::new(y),
+            Dtype::I32,
+            0.0,
+            1.0,
+            &BuildOptions::default(),
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    fn workspace(label: &str) -> PrivateDir {
+        PrivateDir::create(&std::env::temp_dir(), label).unwrap()
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn message(failure: Failure) -> String {
+        match failure {
+            Failure::Usage(message) | Failure::Run(message) => message,
+        }
+    }
+
+    #[test]
+    fn a_destination_is_never_written_in_place_when_staging_fails() {
+        let dir = workspace("stage-collide");
+        let dest = dir.path().join("out.vzc");
+        let old = chart(500);
+        fs::write(&dest, &old).unwrap();
+        // Every staging name this process would try is taken.
+        for attempt in 0..STAGE_ATTEMPTS {
+            let name = format!(".out.vzc.tmp-{}-{attempt}", std::process::id());
+            fs::write(dir.path().join(name), "someone else's").unwrap();
+        }
+        let before = listing(dir.path());
+        let failure = match Output::create(&dest) {
+            Err(failure) => message(failure),
+            Ok(_) => panic!("the destination was opened"),
+        };
+        assert!(failure.contains("temporary"), "{failure}");
+        assert!(failure.contains("left as it was"), "{failure}");
+        // Not truncated, and nothing of anybody's was touched.
+        assert_eq!(fs::read(&dest).unwrap(), old);
+        assert_eq!(listing(dir.path()), before);
+        let name = format!(".out.vzc.tmp-{}-0", std::process::id());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(name)).unwrap(),
+            "someone else's"
+        );
+        // The same for a destination that does not exist yet.
+        let fresh = dir.path().join("new.vzc");
+        for attempt in 0..STAGE_ATTEMPTS {
+            let name = format!(".new.vzc.tmp-{}-{attempt}", std::process::id());
+            fs::write(dir.path().join(name), "taken").unwrap();
+        }
+        assert!(Output::create(&fresh).is_err());
+        assert!(!fresh.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_file_has_the_permissions_of_the_file_it_replaces_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let dir = workspace("stage-mode");
+        // What a plain creation gives here: 0666 less the umask.
+        let plain = dir.path().join("plain");
+        File::create(&plain).unwrap();
+        let default_mode = mode(&plain);
+        let masked = |wanted: u32| wanted & !(0o666 & !default_mode);
+
+        for wanted in [0o600, 0o640, 0o400, 0o664] {
+            let dest = dir.path().join(format!("dest-{wanted:o}"));
+            fs::write(&dest, "old").unwrap();
+            fs::set_permissions(&dest, fs::Permissions::from_mode(wanted)).unwrap();
+            let existing = fs::metadata(&dest).unwrap();
+            // The creation itself, before any later change of mode.
+            let temp = dir.path().join(format!("temp-{wanted:o}"));
+            let file = create_staging_file(&temp, Some(&existing)).unwrap();
+            assert_eq!(mode(&temp), masked(wanted), "created for {wanted:o}");
+            assert_eq!(mode(&temp) & !wanted, 0, "wider than the destination");
+            drop(file);
+            // Exclusive: a second creation under the name fails.
+            let again = create_staging_file(&temp, Some(&existing)).unwrap_err();
+            assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+            // The whole staging step ends on exactly the destination's mode.
+            let (file, staged) = stage(&dest, Some(&existing)).unwrap();
+            assert_eq!(mode(&staged), wanted);
+            drop(file);
+            fs::remove_file(staged).unwrap();
+        }
+        // Nothing to replace: created as any new file is.
+        let temp = dir.path().join("temp-new");
+        create_staging_file(&temp, None).unwrap();
+        assert_eq!(mode(&temp), default_mode);
+        let (_, staged) = stage(&dir.path().join("new.vzc"), None).unwrap();
+        assert_eq!(mode(&staged), default_mode);
+    }
+
+    #[test]
+    fn a_chart_that_does_not_verify_is_not_put_in_place() {
+        let dir = workspace("stage-verify");
+        let dest = dir.path().join("out.vzc");
+        let old = chart(500);
+        fs::write(&dest, &old).unwrap();
+        let options = VerifyOptions {
+            viewports: 5,
+            ..VerifyOptions::default()
+        };
+
+        // A new chart with one damaged level record.
+        let mut damaged = chart(2000);
+        let reader = Reader::open(damaged.as_slice()).unwrap();
+        let level = reader.header().levels[0].clone();
+        drop(reader);
+        damaged[level.offset as usize + 8] ^= 0x7f;
+        let mut out = Output::create(&dest).unwrap();
+        out.file.write_all(&damaged).unwrap();
+        let failure = message(out.finish(Some(&options)).unwrap_err());
+        assert!(failure.contains("did not verify"), "{failure}");
+        assert!(failure.contains("left as it was"), "{failure}");
+        assert_eq!(fs::read(&dest).unwrap(), old);
+        assert_eq!(listing(dir.path()), vec!["out.vzc".to_string()]);
+
+        // Something that is not a chart at all.
+        let mut out = Output::create(&dest).unwrap();
+        out.file.write_all(b"not a chart").unwrap();
+        let failure = message(out.finish(Some(&options)).unwrap_err());
+        assert!(failure.contains("did not verify"), "{failure}");
+        assert_eq!(fs::read(&dest).unwrap(), old);
+        assert_eq!(listing(dir.path()), vec!["out.vzc".to_string()]);
+
+        // Without the check the same bytes are put in place: the check is
+        // what stopped them.
+        let mut out = Output::create(&dest).unwrap();
+        out.file.write_all(&damaged).unwrap();
+        out.finish(None).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), damaged);
+
+        // A good chart passes the check and replaces the damaged one.
+        let good = chart(2000);
+        let mut out = Output::create(&dest).unwrap();
+        out.file.write_all(&good).unwrap();
+        out.finish(Some(&options)).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), good);
+        assert_eq!(listing(dir.path()), vec!["out.vzc".to_string()]);
+    }
 }

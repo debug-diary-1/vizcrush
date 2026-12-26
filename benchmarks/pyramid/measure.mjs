@@ -246,17 +246,39 @@ export function mulberry32(seed) {
   };
 }
 
+/** Windows tried on one level for an aligned viewport with every column filled. */
+const COLD_ALIGNED_ATTEMPTS = 16;
+/** Levels tried: the one drawn, then its neighbours. */
+const COLD_ALIGNED_LEVELS = 6;
+
 /**
  * The cold aligned viewport to measure: `width` columns of one bucket each on
- * a level picked at random among those with at least `width` records, so that
- * every column holds data. A file too small to have such a level gets
- * `{ skipped }` with the reason, and the measurement is left out.
+ * a level picked at random among those with at least `width` records. A file
+ * too small to have such a level gets `{ skipped }` with the reason, and the
+ * measurement is left out.
  *
- * @param {{ levels: { bucket: number, records: number }[] }} header
+ * The measurement is described as reading `width` columns that all hold data.
+ * In an evenly sampled file every bucket of a level does, so any `width` of
+ * them will do. A file with its own x values stores only the buckets that
+ * hold points, and `firstBucket` counts buckets along x, empty ones included:
+ * a level with `width` records can still have fewer than `width` of them in a
+ * row. For such a file `xAt(i)` must return the x of sample `i`. The buckets
+ * of each candidate window are looked up in it, and the first window with
+ * every column filled is taken: among a few on the level drawn, then on the
+ * levels next to it. If none is full, the fullest window found on the level
+ * drawn is taken.
+ *
+ * `filled` in the result is the number of columns that hold data and
+ * `documented` the number the measurement is described as reading; fewer
+ * filled is a reduced workload, to be reported as one.
+ *
+ * @param {object} header the file's header (`levels`; for a file with its own
+ *   x values also `mode`, `count`, `origin` and `x.max`)
  * @param {number} width
  * @param {() => number} random
+ * @param {(index: number) => number} [xAt]
  */
-export function coldAlignedViewport(header, width, random) {
+export function coldAlignedViewport(header, width, random, xAt) {
   const usable = header.levels
     .map((level, index) => ({ level, index }))
     .filter(({ level }) => level.records >= width);
@@ -266,17 +288,82 @@ export function coldAlignedViewport(header, width, random) {
       skipped: `no level of this file has ${width} records (the largest has ${most}), so no aligned viewport fills ${width} columns`,
     };
   }
-  const pick = usable[Math.floor(random() * usable.length)];
-  const firstBucket = Math.floor(random() * (pick.level.records - width + 1));
-  return {
+  const drawn = Math.floor(random() * usable.length);
+  const choose = ({ level, index }, firstBucket, filled) => ({
     viewport: {
       xMin: 0,
       xMax: 1,
       width,
-      aligned: { level: pick.index, firstBucket, bucketsPerColumn: 1 },
+      aligned: { level: index, firstBucket, bucketsPerColumn: 1 },
     },
-    columnWidth: pick.level.bucket,
+    columnWidth: level.bucket,
+    filled,
+    documented: width,
+  });
+  if (header.mode !== "explicit") {
+    const pick = usable[drawn];
+    return choose(pick, Math.floor(random() * (pick.level.records - width + 1)), width);
+  }
+  if (typeof xAt !== "function") {
+    throw new TypeError(
+      "a file with its own x values needs xAt to find the buckets that hold data",
+    );
+  }
+  const count = header.count;
+  /** The fullest of a few windows of one level, and how many columns it fills. */
+  const fullest = ({ level }) => {
+    // The bucket a point falls in, as the reader computes it.
+    const bucketOf = (x) => Math.floor((x - header.origin) / level.bucket);
+    /** The first sample at or after `from` whose bucket is `k` or later. */
+    const firstIn = (k, from) => {
+      // The next bucket usually starts close by: double the reach, then halve.
+      let low = from;
+      let reach = 1;
+      while (low + reach < count && bucketOf(xAt(low + reach)) < k) {
+        low += reach;
+        reach *= 2;
+      }
+      let high = Math.min(count, low + reach);
+      if (low < count && bucketOf(xAt(low)) < k) low++;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (bucketOf(xAt(middle)) < k) low = middle + 1;
+        else high = middle;
+      }
+      return low;
+    };
+    // Buckets are numbered from 0 to that of the last point.
+    const buckets = bucketOf(header.x.max) + 1;
+    let best = null;
+    for (let attempt = 0; attempt < COLD_ALIGNED_ATTEMPTS; attempt++) {
+      const firstBucket = Math.floor(random() * Math.max(1, buckets - width + 1));
+      let filled = 0;
+      let sample = firstIn(firstBucket, 0);
+      for (let column = 0; column < width; column++) {
+        const next = firstIn(firstBucket + column + 1, sample);
+        if (next > sample) filled++;
+        sample = next;
+      }
+      if (best === null || filled > best.filled) best = { firstBucket, filled };
+      if (filled === width) break;
+    }
+    return best;
   };
+  // The level drawn, then its neighbours, nearest first: a finer one (levels
+  // are stored coarsest first), where a gap in x spans fewer columns' worth
+  // of buckets, then a coarser one, whose wider buckets may leave none empty.
+  const order = [drawn];
+  for (let away = 1; order.length < Math.min(usable.length, COLD_ALIGNED_LEVELS); away++) {
+    if (drawn + away < usable.length) order.push(drawn + away);
+    if (drawn - away >= 0) order.push(drawn - away);
+  }
+  let first = null;
+  for (const pick of order.slice(0, COLD_ALIGNED_LEVELS).map((index) => usable[index])) {
+    const best = fullest(pick);
+    if (best.filled === width) return choose(pick, best.firstBucket, width);
+    first ??= { pick, best };
+  }
+  return choose(first.pick, first.best.firstBucket, first.best.filled);
 }
 
 /**

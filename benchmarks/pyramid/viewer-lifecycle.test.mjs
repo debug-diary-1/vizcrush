@@ -32,13 +32,31 @@ class FakeClassList {
 }
 
 const nothing = () => {};
-const context = new Proxy(
-  {},
-  {
-    get: (target, key) =>
-      key in target ? target[key] : key === "measureText" ? () => ({ width: 10 }) : nothing,
-  },
-);
+
+/**
+ * A canvas context that draws nothing and remembers the filled rectangles and
+ * the text of the picture being painted: `picture` starts again each time the
+ * whole canvas is filled, which is how the viewer begins a redraw.
+ */
+function recordingContext(canvas) {
+  const target = {
+    picture: [],
+    measureText: () => ({ width: 10 }),
+    fillRect(x, y, width, height) {
+      // Opaque and over the whole canvas: the background. (The strip marks
+      // its window with a translucent fill that can be as wide.)
+      const opaque = target.globalAlpha === undefined || target.globalAlpha === 1;
+      if (opaque && x === 0 && y === 0 && width === canvas.width && height === canvas.height) {
+        target.picture = [];
+      }
+      target.picture.push([target.fillStyle, x, y, width, height]);
+    },
+    fillText(text, x, y) {
+      target.picture.push([target.fillStyle, text, x, y]);
+    },
+  };
+  return new Proxy(target, { get: (held, key) => (key in held ? held[key] : nothing) });
+}
 
 class FakeElement {
   constructor(tag = "div") {
@@ -61,7 +79,16 @@ class FakeElement {
   setPointerCapture() {}
   releasePointerCapture() {}
   getContext() {
-    return context;
+    this.context ??= recordingContext(this);
+    return this.context;
+  }
+  /** Every element under this one with the tag, in document order. */
+  all(tag, found = []) {
+    for (const child of this.children) {
+      if (child.tagName === tag) found.push(child);
+      child.all?.(tag, found);
+    }
+    return found;
   }
   getBoundingClientRect() {
     return { left: 0, top: 0, width: 800, height: 400 };
@@ -179,14 +206,47 @@ const { mountViewer, tickValues, ViewerSupersededError } = await import(pathToFi
 afterAll(() => rmSync(copyFolder, { recursive: true, force: true }));
 
 const viewers = [];
-function mount(options = {}) {
+function mount(options = {}, width = 800) {
   const container = new FakeElement();
   const viewer = mountViewer(container, options);
   viewers.push(viewer);
   const observer = observers.at(-1);
-  observer.callback([{ target: observer.target, contentRect: { width: 800, height: 400 } }]);
-  return { viewer, container };
+  const resize = (columns, rows = 400) =>
+    observer.callback([{ target: observer.target, contentRect: { width: columns, height: rows } }]);
+  resize(width);
+  const [canvas, overview] = container.all("canvas");
+  return { viewer, container, canvas, overview, resize };
 }
+
+/** Run frames until the viewer has drawn the reader's answer for its window. */
+async function rest(viewer, frames = 600) {
+  for (let i = 0; i < frames; i++) {
+    await frame();
+    if (!viewer.stats.pending) return;
+  }
+  throw new Error("the viewer did not come to rest");
+}
+
+/**
+ * The runs of the series in a canvas's last picture, as [column, top, height]:
+ * in the line colour on the chart, in the muted one on the strip under it.
+ */
+function runs(canvas, viewer, color = viewer._colors.line) {
+  return canvas.context.picture
+    .filter((entry) => entry.length === 5 && entry[0] === color && entry[3] === 1)
+    .map(([, column, top, , height]) => [column, top, height]);
+}
+
+/** The text of the panel under the chart. */
+function hudText(container) {
+  const hud = container.all("div").find((node) => node.className === "vzc-hud");
+  return hud.children
+    .map((cell) => String(cell.innerHTML ?? "").replace(/<[^>]*>/gu, ""))
+    .join(" | ")
+    .replace(/\s+/gu, " ");
+}
+
+const stripRuns = (overview, viewer) => runs(overview, viewer, viewer._colors.muted);
 
 afterEach(() => {
   for (const viewer of viewers.splice(0)) viewer.destroy();
@@ -198,6 +258,40 @@ function uniformFile(count, seed = 1) {
   const y = new Float32Array(count);
   for (let i = 0; i < count; i++) y[i] = Math.sin(i * 0.01 * seed) * 100 + (i % 7);
   return reader.buildChartFile({ y, xStart: 0, xStep: 1 });
+}
+
+/**
+ * A byte source whose reads wait from `hold()` until `release()`: the file is
+ * open, and its viewports do not arrive.
+ */
+function holding(bytes) {
+  const inner = reader.bufferSource(bytes);
+  let gate = Promise.resolve();
+  let open = null;
+  return {
+    hold() {
+      gate = new Promise((done) => {
+        open = done;
+      });
+    },
+    release() {
+      open?.();
+    },
+    source: {
+      size: () => inner.size(),
+      read: (offset, length, signal) => gate.then(() => inner.read(offset, length, signal)),
+    },
+  };
+}
+
+function noise(count, seed = 7) {
+  const y = new Float64Array(count);
+  let state = seed;
+  for (let i = 0; i < count; i++) {
+    state = (state * 1103515245 + 12345) % 2147483648;
+    y[i] = state / 2147483648 - 0.5;
+  }
+  return y;
 }
 
 /** A byte source that answers nothing until `release()` is called. */
@@ -217,7 +311,7 @@ function gated(bytes) {
 }
 
 describe("viewer: ready and open() settle against their own source", () => {
-  it("resolves after the exact whole-series paint", async () => {
+  it("resolves after the exact whole-series paint when nothing navigated first", async () => {
     const { viewer } = mount({ source: { bytes: uniformFile(200_000) } });
     expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
     expect(viewer.stats).toMatchObject({ exact: true, pointsInView: 200_000 });
@@ -431,5 +525,365 @@ describe("viewer: axis ticks", () => {
     });
     expect(await settle(viewer.ready, 50)).toMatchObject({ state: "resolved" });
     expect(viewer.stats).toMatchObject({ exact: true, pointsInView: 2 });
+  });
+});
+
+describe("viewer: the first paint of a source", () => {
+  it("settles ready on the zoomed answer when the user zoomed while the file was opening", async () => {
+    const held = holding(uniformFile(2_000_000));
+    const chart = await reader.ChartFile.open(held.source);
+    held.hold();
+    const { viewer } = mount();
+    const opened = watch(viewer.open({ chart }));
+    for (let i = 0; i < 3; i++) await new Promise((done) => setTimeout(done, 0));
+    // The file is open and laid out; its whole-series answer has not arrived.
+    expect(viewer.chart).toBe(chart);
+    const whole = viewer.stats.xMax - viewer.stats.xMin;
+    viewer.zoom(4);
+    for (let i = 0; i < 5; i++) await frame();
+    expect(viewer.stats.xMax - viewer.stats.xMin).toBeLessThan(whole / 2);
+    expect(opened.state).toBe("pending");
+
+    held.release();
+    expect(await settle(opened)).toMatchObject({ state: "resolved" });
+    const stats = viewer.stats;
+    expect(stats).toMatchObject({ pending: false, exact: true });
+    expect(stats.xMax - stats.xMin).toBeLessThan(whole / 2);
+    expect(stats.pointsInView).toBeLessThan(2_000_000);
+    // That was not the whole series, so it is not the first-paint time.
+    expect(viewer.firstPaintMs).toBeNull();
+
+    viewer.reset();
+    await rest(viewer);
+    expect(viewer.stats.pointsInView).toBe(2_000_000);
+    expect(viewer.firstPaintMs).not.toBeNull();
+  });
+
+  it("is the whole series, with its time, when nothing moved first", async () => {
+    const { viewer } = mount({ source: { bytes: uniformFile(2_000_000) } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    expect(viewer.stats).toMatchObject({ exact: true, pointsInView: 2_000_000 });
+    expect(viewer.firstPaintMs).not.toBeNull();
+  });
+});
+
+describe("viewer: a file with no points", () => {
+  const empty = () => reader.buildChartFile({ y: new Float32Array(0), xStart: 0, xStep: 1 });
+
+  it("shows nothing of the file before it and waits for nothing", async () => {
+    const held = holding(uniformFile(3_000_000));
+    const chart = await reader.ChartFile.open(held.source);
+    const { viewer, container, canvas, overview, resize } = mount({ source: { chart } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    await new Promise((done) => setTimeout(done, 300));
+    for (let i = 0; i < 5; i++) await frame();
+    expect(runs(canvas, viewer).length).toBeGreaterThan(0);
+    expect(stripRuns(overview, viewer).length).toBeGreaterThan(0);
+    // A view whose answer never arrives is on screen when the file changes.
+    held.hold();
+    viewer.zoom(3);
+    await frame();
+    viewer.pan(300);
+    await frame();
+    expect(viewer.stats.pending).toBe(true);
+    expect(viewer.stats.pointsInView).toBeGreaterThan(0);
+    expect(hudText(container)).toContain("3,000,000");
+    // One more move, which no frame has shown yet when the file changes.
+    viewer.pan(-40);
+
+    expect(await settle(viewer.open({ bytes: empty() }), 50)).toMatchObject({ state: "resolved" });
+    held.release();
+    for (let i = 0; i < 5; i++) await frame();
+    const shown = {
+      pending: false,
+      pointsInView: 0,
+      totalPoints: 0,
+      answerMs: null,
+      lastRequests: 0,
+      lastBytes: 0,
+      level: null,
+      xMin: null,
+      xMax: null,
+    };
+    expect(viewer.stats).toMatchObject(shown);
+    expect(runs(canvas, viewer)).toEqual([]);
+    expect(stripRuns(overview, viewer)).toEqual([]);
+    // The panel under the chart says the same, with nothing of the last file.
+    expect(hudText(container)).toContain("no points");
+    expect(hudText(container)).toMatch(/in view 0 of 0 points\s*\|/u);
+    expect(hudText(container)).not.toMatch(/3,000,000|exact|approximate|loading/u);
+
+    // Nothing a person can do to an empty chart starts a wait or throws.
+    const event = { preventDefault() {}, clientX: 300, pointerId: 1, deltaX: 0, deltaMode: 0 };
+    canvas.dispatchEvent({ ...event, type: "wheel", deltaY: -400 });
+    for (const key of ["ArrowRight", "+", "-", "Home", "PageDown"]) {
+      canvas.dispatchEvent({ ...event, type: "keydown", key });
+    }
+    canvas.dispatchEvent({ ...event, type: "dblclick" });
+    canvas.dispatchEvent({ ...event, type: "pointerdown", pointerType: "mouse", button: 0 });
+    canvas.dispatchEvent({ ...event, type: "pointermove", clientX: 350 });
+    canvas.dispatchEvent({ ...event, type: "pointerup" });
+    overview.dispatchEvent({ ...event, type: "pointerdown" });
+    viewer.zoom(2);
+    viewer.pan(40);
+    viewer.reset();
+    resize(640, 300);
+    for (let i = 0; i < 5; i++) await frame();
+    await new Promise((done) => setTimeout(done, 300));
+    for (let i = 0; i < 5; i++) await frame();
+    expect(viewer.stats).toMatchObject(shown);
+    const trace = await settle(viewer.runTrace(1, 10), 5);
+    expect(trace.state).toBe("rejected");
+
+    // And the next file opens as any other.
+    expect(await settle(viewer.open({ bytes: uniformFile(50_000) }))).toMatchObject({
+      state: "resolved",
+    });
+    expect(viewer.stats).toMatchObject({ pending: false, exact: true, pointsInView: 50_000 });
+  });
+});
+
+describe("viewer: a viewport that could not be read", () => {
+  it("takes the error off the chart when a later answer is drawn", async () => {
+    const { viewer, container } = mount({ source: { bytes: uniformFile(3_000_000) } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    const message = viewer._messageNode;
+    expect(message.hidden).toBe(true);
+    const view = viewer.chart.view.bind(viewer.chart);
+    let failing = true;
+    viewer.chart.view = (...args) =>
+      failing ? Promise.reject(new Error("the network went away")) : view(...args);
+    const errors = [];
+    viewer.container.addEventListener("vzc:error", (event) => errors.push(event.detail));
+    viewer.zoom(5);
+    for (let i = 0; i < 10 && errors.length === 0; i++) await frame();
+    expect(errors.length).toBe(1);
+    expect(message.hidden).toBe(false);
+    expect(message.textContent).toContain("the network went away");
+    // The panel says it of the window on screen, and claims nothing exact.
+    for (let i = 0; i < 3; i++) await frame();
+    expect(viewer.stats).toMatchObject({ failed: true, pending: true });
+    expect(hudText(container)).toContain("not read");
+    expect(hudText(container)).not.toMatch(/exact|loading/u);
+
+    failing = false;
+    viewer.pan(60);
+    await rest(viewer);
+    expect(viewer.stats).toMatchObject({ pending: false, exact: true, failed: false });
+    expect(message.hidden).toBe(true);
+    expect(message.textContent).toBe("");
+    for (let i = 0; i < 3; i++) await frame();
+    expect(hudText(container)).toContain("exact");
+    expect(hudText(container)).not.toContain("not read");
+  });
+});
+
+describe("viewer: the whole-series view holds every point", () => {
+  it("with its own x values and the last point on a bucket edge", async () => {
+    // x = 0 … 64,000: the length fits 512 columns of one level exactly, and
+    // the last point starts a bucket of its own, one column too far.
+    const count = 64_001;
+    const x = Float64Array.from({ length: count }, (_, i) => i);
+    const { viewer } = mount(
+      { source: { bytes: reader.buildChartFile({ x, y: noise(count) }) } },
+      512,
+    );
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    expect(viewer.stats).toMatchObject({ exact: true, pointsInView: count });
+  });
+
+  it("at every width, for series that end on and beside bucket edges", async () => {
+    for (const [count, width] of [
+      [64_001, 500],
+      [96_001, 1000],
+      [128_000, 2000],
+      [128_001, 2000],
+      [1_000_001, 800],
+    ]) {
+      const x = Float64Array.from({ length: count }, (_, i) => i);
+      const bytes = reader.buildChartFile({ x, y: noise(count) });
+      const { viewer } = mount({ source: { bytes } }, width);
+      expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+      expect(viewer.stats, `${count} points in ${width} columns`).toMatchObject({
+        exact: true,
+        pointsInView: count,
+      });
+    }
+  });
+
+  it("at an origin where x cannot tell neighbouring samples apart", async () => {
+    // At 1e16 a double moves in steps of 2: samples one apart share bounds.
+    for (const count of [1, 2, 3, 300, 5000]) {
+      const bytes = reader.buildChartFile({ y: noise(count), xStart: 1e16, xStep: 1 });
+      const { viewer, canvas } = mount({ source: { bytes } });
+      expect(await settle(viewer.ready, 100), `${count} points`).toMatchObject({
+        state: "resolved",
+      });
+      expect(viewer.stats, `${count} points`).toMatchObject({ exact: true, pointsInView: count });
+      expect(runs(canvas, viewer).length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("viewer: raw windows at an origin where x is coarse", () => {
+  /** The samples the window on screen is meant to hold, counted in samples. */
+  function meant(viewer) {
+    const samples = viewer._ladder[viewer._zi].colX / viewer.chart.header.x.step;
+    const clamp = (value) => Math.min(viewer.chart.count, Math.max(0, value));
+    const first = clamp(Math.ceil(viewer._k0 * samples - 1 / 3));
+    const end = clamp(Math.ceil((viewer._k0 + viewer.columns) * samples - 1 / 3));
+    return end - first;
+  }
+
+  it("hold the samples they are meant to, wherever they are panned", async () => {
+    const count = 5000;
+    const bytes = reader.buildChartFile({ y: noise(count), xStart: 1e16, xStep: 1 });
+    const { viewer } = mount({ source: { bytes } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    for (const [steps, pans] of [
+      [1, [37, 5, -12, 300, -300]],
+      [2, [1, 1, 1, 250, -77]],
+      [3, [-90, 13, 800, -800, 3]],
+    ]) {
+      viewer.zoom(steps);
+      await rest(viewer);
+      for (const pan of pans) {
+        viewer.pan(pan);
+        await rest(viewer);
+        const stats = viewer.stats;
+        expect(stats.exact).toBe(true);
+        expect(stats.mode).toBe("raw");
+        // Every sample of the window, and at most the neighbours that x
+        // cannot tell from its edges.
+        expect(stats.pointsInView).toBeGreaterThanOrEqual(meant(viewer));
+        expect(stats.pointsInView).toBeLessThanOrEqual(meant(viewer) + 4);
+      }
+    }
+  });
+
+  /** A viewer zoomed `depth` steps in around `column`, at rest. */
+  async function zoomed(bytes, depth, column) {
+    const mounted = mount({ source: { bytes } });
+    expect(await settle(mounted.viewer.ready)).toMatchObject({ state: "resolved" });
+    mounted.viewer.zoom(depth, column);
+    await rest(mounted.viewer);
+    return mounted;
+  }
+
+  /**
+   * The same windows reached two ways: in small pans, which hold columns over
+   * from one answer to the next where the grid allows, and in one move from a
+   * view zoomed around another column, which holds other answers.
+   */
+  async function reachedTwoWays(bytes, depth) {
+    const walked = await zoomed(bytes, depth, 400);
+    let differ = 0;
+    for (const pan of [37, 5, -12, 3, 61, 1]) {
+      walked.viewer.pan(pan);
+      await rest(walked.viewer);
+      const direct = await zoomed(bytes, depth, 123);
+      direct.viewer.pan(walked.viewer._k0 - direct.viewer._k0);
+      await rest(direct.viewer);
+      expect(direct.viewer._k0).toBe(walked.viewer._k0);
+      const a = runs(walked.canvas, walked.viewer);
+      expect(a.length).toBeGreaterThan(0);
+      if (JSON.stringify(a) !== JSON.stringify(runs(direct.canvas, direct.viewer))) differ++;
+      direct.viewer.destroy();
+    }
+    return differ;
+  }
+
+  it("draw the same picture however the window was reached", async () => {
+    const count = 5000;
+    for (const [xStart, xStep] of [
+      [1e16, 1],
+      [3e15, 1],
+    ]) {
+      const bytes = reader.buildChartFile({ y: noise(count), xStart, xStep });
+      for (const depth of [2, 4, 6, 8]) {
+        expect(await reachedTwoWays(bytes, depth), `${xStart}, depth ${depth}`).toBe(0);
+      }
+    }
+  });
+
+  it("keep one grid where x still tells samples apart, down to the step where it does not", async () => {
+    // 48 kHz at epoch seconds: 87 values of x per sample.
+    const count = 400_000;
+    const bytes = reader.buildChartFile({ y: noise(count), xStart: 1.7e9, xStep: 1 / 48_000 });
+    const { viewer } = mount({ source: { bytes } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    expect(viewer.stats.pointsInView).toBe(count);
+    const raw = viewer._ladder.map((entry, zi) => zi).filter((zi) => viewer._ladder[zi].level < 0);
+    const samples = (zi) => viewer._ladder[zi].colX * 48_000;
+    // An edge of a column of p / 2^q samples comes within 1 / (3 * 2^q) of a
+    // sample; x is spaced 0.0115 samples here. The steps whose edges come
+    // within three spacings are the ones below, and only they lose the grid.
+    const close = [3 / 16, 3 / 32, 1 / 16, 3 / 64, 1 / 32];
+    for (const zi of raw.slice(1)) {
+      const near = close.some((width) => Math.abs(samples(zi) - width) < 1e-6);
+      expect(viewer._gridless(zi), `${samples(zi)} samples a column`).toBe(near);
+    }
+    const whole = raw.find((zi) => Math.abs(samples(zi) - 1) < 1e-6);
+    viewer.zoom(whole);
+    await rest(viewer);
+    expect(viewer.stats.mode).toBe("raw");
+    for (const pan of [37, 5, -12, 3000, -811]) {
+      viewer.pan(pan);
+      await rest(viewer);
+      expect(viewer.stats.exact).toBe(true);
+      expect(viewer.stats.pointsInView).toBe(meant(viewer));
+    }
+    for (const depth of [whole, raw.at(-1)]) expect(await reachedTwoWays(bytes, depth)).toBe(0);
+  });
+
+  it("keep one grid on every raw step of a recording at 100 Hz", async () => {
+    const bytes = reader.buildChartFile({ y: noise(200_000), xStart: 1.7e9, xStep: 0.01 });
+    const { viewer } = mount({ source: { bytes } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    const raw = viewer._ladder.filter((entry) => entry.level < 0);
+    expect(raw.length).toBeGreaterThan(10);
+    for (let zi = 1; zi < viewer._ladder.length; zi++) expect(viewer._gridless(zi)).toBe(false);
+  });
+});
+
+describe("viewer: values near the largest a double holds", () => {
+  it("draws the series, the strip and the y ticks", async () => {
+    const y = Float64Array.from(noise(4000), (value) => value * 1.9 * 1e308);
+    y[0] = -1e308;
+    y[1] = 1e308;
+    const bytes = reader.buildChartFile({ y, xStart: 0, xStep: 1 });
+    const { viewer, canvas, overview } = mount({ source: { bytes } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    expect(viewer.stats).toMatchObject({ exact: true, pointsInView: 4000 });
+    await new Promise((done) => setTimeout(done, 300));
+    for (let i = 0; i < 5; i++) await frame();
+
+    const drawn = runs(canvas, viewer);
+    expect(drawn.length).toBe(800);
+    const tops = drawn.map(([, top]) => top);
+    const ends = drawn.map(([, top, height]) => top + height - 1);
+    for (const row of [...tops, ...ends]) expect(Number.isInteger(row)).toBe(true);
+    // The two extremes are 6% of the height from the edges of the plot.
+    const rows = canvas.height - 20;
+    expect(Math.min(...tops)).toBeGreaterThan(0.03 * rows);
+    expect(Math.min(...tops)).toBeLessThan(0.08 * rows);
+    expect(Math.max(...ends)).toBeGreaterThan(0.92 * rows);
+    expect(Math.max(...ends)).toBeLessThan(0.97 * rows);
+    const labels = canvas.context.picture.filter((entry) => entry.length === 4);
+    // Ticks at round values, labelled so that they can be read.
+    const yLabels = labels.filter(([, , x]) => x === 6).map(([, text]) => text);
+    expect(yLabels).toEqual(["-1e308", "-5e307", "0", "5e307"]);
+    // The strip under the chart, in its own colour.
+    expect(stripRuns(overview, viewer).length).toBe(overview.width);
+  });
+
+  it("draws a series that stays at the largest value", async () => {
+    const y = new Float64Array(500).fill(Number.MAX_VALUE);
+    const bytes = reader.buildChartFile({ y, xStart: 0, xStep: 1 });
+    const { viewer, canvas } = mount({ source: { bytes } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    const drawn = runs(canvas, viewer);
+    expect(drawn.length).toBeGreaterThan(0);
+    for (const [, top] of drawn) expect(Number.isInteger(top)).toBe(true);
   });
 });

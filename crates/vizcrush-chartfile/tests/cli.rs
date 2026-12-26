@@ -598,18 +598,6 @@ fn the_output_cannot_be_an_input_and_is_replaced_whole() {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        // An output that is a symbolic link is written through, not replaced.
-        let real = path(&dir, "real.vzc");
-        let link = path(&dir, "link.vzc");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        ok(&[
-            "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &link,
-        ]);
-        assert!(std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(std::fs::read(&real).unwrap(), good);
     }
 }
 
@@ -678,4 +666,318 @@ fn csv_scratch_files_are_private_and_removed() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n");
     assert_eq!(names(&temp), planted);
     assert!(!std::path::Path::new(&failed).exists());
+}
+
+#[cfg(unix)]
+fn mode_of(path: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn i32_column(path: &str, count: i32) {
+    let bytes: Vec<u8> = (0..count).flat_map(|v| (v % 23).to_le_bytes()).collect();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[cfg(unix)]
+type Runner = Box<dyn Fn(&[&str]) -> Output>;
+
+/// `vzc` as a user who may not create files in a directory of mode 0555.
+/// The test's own user will do unless it is root, whom the mode does not
+/// stop; then the unprivileged user "nobody" runs it, if it can reach the
+/// files at all. `None` when neither is possible here.
+#[cfg(unix)]
+fn vzc_without_privilege(locked: &std::path::Path) -> Option<Runner> {
+    use std::os::unix::process::CommandExt;
+    let probe = locked.join("probe");
+    if std::fs::File::create(&probe).is_err() {
+        return Some(Box::new(vzc));
+    }
+    std::fs::remove_file(&probe).unwrap();
+    let as_nobody = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vzc"))
+            .args(args)
+            .uid(65534)
+            .gid(65534)
+            .output()
+    };
+    // Can that user run the binary and read the files?
+    let existing = locked.join("out.vzc");
+    match as_nobody(&["info", &existing.to_string_lossy()]) {
+        Ok(output) if output.status.success() => {
+            Some(Box::new(move |args| as_nobody(args).expect("run vzc")))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_that_cannot_stage_leaves_the_destination_alone() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-locked");
+    if root.join("d").exists() {
+        set_mode(&root.join("d"), 0o755);
+    }
+    let dir = scratch("locked");
+    set_mode(&dir, 0o755);
+    let y = path(&dir, "y.raw");
+    i32_column(&y, 1000);
+    let locked = dir.join("d");
+    std::fs::create_dir(&locked).unwrap();
+    let out = path(&locked, "out.vzc");
+    ok(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &out,
+    ]);
+    let old = std::fs::read(&out).unwrap();
+    // The chart may be written by anyone; its directory takes no new files.
+    set_mode(std::path::Path::new(&out), 0o666);
+    set_mode(&locked, 0o555);
+    let listing = names(&locked);
+
+    let Some(run) = vzc_without_privilege(&locked) else {
+        eprintln!("skipped: no way to run vzc without privilege over {locked:?}");
+        set_mode(&locked, 0o755);
+        return;
+    };
+    // A build that would succeed, one that fails after the output is
+    // opened (a step of zero), and one into a new name in that directory.
+    for (step, target) in [("2", "out.vzc"), ("0", "out.vzc"), ("2", "new.vzc")] {
+        let target = path(&locked, target);
+        let output = run(&[
+            "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", step, "-o", &target,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "step {step}: {}",
+            stderr(&output)
+        );
+        if step != "0" {
+            assert!(
+                stderr(&output).contains("cannot create a temporary file"),
+                "{}",
+                stderr(&output)
+            );
+        }
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            old,
+            "the old chart was damaged"
+        );
+        assert_eq!(names(&locked), listing);
+    }
+    set_mode(&locked, 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_output_keeps_the_link_and_replaces_its_target() {
+    let dir = scratch("link");
+    let y = path(&dir, "y.raw");
+    i32_column(&y, 1000);
+    let nan = path(&dir, "nan.raw");
+    std::fs::write(&nan, f32::NAN.to_le_bytes().repeat(10)).unwrap();
+    // The link and the chart it names live in different directories.
+    let links = dir.join("links");
+    let charts = dir.join("charts");
+    std::fs::create_dir(&links).unwrap();
+    std::fs::create_dir(&charts).unwrap();
+    let real = path(&charts, "real.vzc");
+    let link = path(&links, "current.vzc");
+    ok(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &real,
+    ]);
+    let old = std::fs::read(&real).unwrap();
+    set_mode(std::path::Path::new(&real), 0o640);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // Through a second link too.
+    let hop = path(&links, "hop.vzc");
+    std::os::unix::fs::symlink(&link, &hop).unwrap();
+    let is_link = |p: &str| {
+        std::fs::symlink_metadata(p)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    };
+
+    // A failed build through the link leaves the chart as it was.
+    let output = vzc(&[
+        "build", "--y", &nan, "--dtype", "f32", "--start", "0", "--step", "1", "-o", &link,
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(std::fs::read(&real).unwrap(), old);
+
+    for (step, through) in [("2", &link), ("3", &hop)] {
+        ok(&[
+            "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", step, "-o", through,
+        ]);
+        assert!(
+            is_link(&link) && is_link(&hop),
+            "a link was replaced by a file"
+        );
+        assert!(!is_link(&real));
+        let info = ok(&["info", &real]);
+        assert!(
+            info.contains(&format!(r#""x":{{"start":0,"step":{step}}}"#)),
+            "{info}"
+        );
+        assert_eq!(ok(&["verify", through, "--viewports", "5"]), "ok\n");
+        assert_eq!(mode_of(&real), 0o640);
+        // Staged beside the chart, and nothing left in either directory.
+        assert_eq!(names(&charts), vec!["real.vzc".to_string()]);
+        assert_eq!(
+            names(&links),
+            vec!["current.vzc".to_string(), "hop.vzc".to_string()]
+        );
+    }
+
+    // A link that names nothing is an error: nothing is created.
+    let dangling = path(&links, "dangling.vzc");
+    let missing = path(&charts, "missing.vzc");
+    std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+    let output = vzc(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &dangling,
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("symbolic link"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(is_link(&dangling));
+    assert!(!std::path::Path::new(&missing).exists());
+    assert_eq!(names(&charts), vec!["real.vzc".to_string()]);
+    // A link to a directory likewise.
+    let to_dir = path(&links, "dir.vzc");
+    std::os::unix::fs::symlink(&charts, &to_dir).unwrap();
+    let output = vzc(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &to_dir,
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(names(&charts), vec!["real.vzc".to_string()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_is_written_in_place() {
+    use std::os::unix::fs::FileTypeExt;
+    let dir = scratch("device");
+    let y = path(&dir, "y.raw");
+    i32_column(&y, 1000);
+    let is_device = || {
+        std::fs::symlink_metadata("/dev/null")
+            .unwrap()
+            .file_type()
+            .is_char_device()
+    };
+    assert!(is_device());
+    let output = vzc(&[
+        "build",
+        "--y",
+        &y,
+        "--dtype",
+        "i32",
+        "--start",
+        "0",
+        "--step",
+        "1",
+        "-o",
+        "/dev/null",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(is_device(), "/dev/null was replaced");
+    // And through a link to it.
+    let link = path(&dir, "null.vzc");
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    ok(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &link,
+    ]);
+    assert!(is_device());
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    // Nothing can be read back from a device, so --verify is refused.
+    let output = vzc(&[
+        "build",
+        "--y",
+        &y,
+        "--dtype",
+        "i32",
+        "--start",
+        "0",
+        "--step",
+        "1",
+        "--verify",
+        "-o",
+        "/dev/null",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--verify needs"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(is_device());
+    assert_eq!(
+        names(&dir),
+        vec!["null.vzc".to_string(), "y.raw".to_string()]
+    );
+}
+
+#[test]
+fn build_verify_checks_the_new_chart_before_it_replaces_the_old_one() {
+    let dir = scratch("build-verify");
+    let y = path(&dir, "y.raw");
+    i32_column(&y, 20_000);
+    let out = path(&dir, "out.vzc");
+    // Uniform, with a ladder other than the default one.
+    let output = vzc(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "--base", "16",
+        "--verify", "-o", &out,
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let log = stderr(&output);
+    assert!(log.contains("not yet in place"), "{log}");
+    assert!(log.contains("records re-derived"), "{log}");
+    assert!(log.contains("viewports checked: 100 aligned"), "{log}");
+    assert!(stdout(&output).is_empty());
+    assert_eq!(
+        ok(&["verify", &out, "--base", "16", "--viewports", "5"]),
+        "ok\n"
+    );
+    let first = std::fs::read(&out).unwrap();
+    // The check changes nothing in the file that is written.
+    let plain = path(&dir, "plain.vzc");
+    ok(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "--base", "16", "-o",
+        &plain,
+    ]);
+    assert!(std::fs::read(&plain).unwrap() == first);
+    // Explicit mode, from a CSV, replacing the chart that is there.
+    let csv = path(&dir, "in.csv");
+    let text: String = (0..3000)
+        .map(|i| format!("{},{}\n", i * 2, i % 31))
+        .collect();
+    std::fs::write(&csv, text).unwrap();
+    let output = vzc(&[
+        "build", "--csv", &csv, "--x-col", "0", "--y-col", "1", "--verify", "-o", &out,
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(ok(&["info", &out]).contains(r#""mode":"explicit","count":3000"#));
+    assert_eq!(
+        names(&dir),
+        vec![
+            "in.csv".to_string(),
+            "out.vzc".to_string(),
+            "plain.vzc".to_string(),
+            "y.raw".to_string()
+        ]
+    );
 }

@@ -3,6 +3,7 @@ import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { ChartFile, bufferSource, buildChartFile } from "../../packages/chartfile/src/index.ts";
 import {
   coldAlignedViewport,
   coldRawViewport,
@@ -171,6 +172,83 @@ describe("cold viewports", () => {
     expect(coldAlignedViewport({ levels: [] }, 2000, mulberry32(1)).skipped).toMatch(
       /largest has 0/,
     );
+  });
+
+  it("says how many columns of an aligned viewport hold data: all, in an evenly sampled file", () => {
+    const choice = coldAlignedViewport({ levels: levels(1_000_000) }, 2000, mulberry32(7));
+    expect(choice).toMatchObject({ filled: 2000, documented: 2000 });
+    // The draws are the ones this always made: committed runs stay repeatable.
+    const random = mulberry32(7);
+    const usable = levels(1_000_000).filter((level) => level.records >= 2000);
+    const level = usable[Math.floor(random() * usable.length)];
+    expect(choice.viewport.aligned.firstBucket).toBe(
+      Math.floor(random() * (level.records - 2000 + 1)),
+    );
+  });
+
+  /** A file with its own x values, opened: its header, and its reader. */
+  async function explicit(x) {
+    const y = Float32Array.from(x, (_, i) => Math.sin(i * 0.37));
+    const bytes = buildChartFile({ x: Float64Array.from(x), y });
+    const chart = await ChartFile.open(bufferSource(bytes));
+    return { chart, header: chart.header, xAt: (index) => x[index] };
+  }
+
+  /** The columns of the reader's answer that hold points. */
+  async function filledColumns(chart, viewport) {
+    const answer = await chart.view(viewport);
+    expect(answer).toMatchObject({ mode: "aligned", exact: true });
+    return answer.columns.count.reduce((sum, count) => sum + (count > 0 ? 1 : 0), 0);
+  }
+
+  it("finds an aligned window whose columns all hold data in a file with gaps in x", async () => {
+    // Half the range is empty: a run of 100,000 points, a gap as long, and so
+    // on. A level whose buckets are wider than 200 has no 500 full in a row.
+    const x = [];
+    for (let i = 0; i < 400_000; i++) x.push(i + 100_000 * Math.floor(i / 100_000));
+    const { chart, header, xAt } = await explicit(x);
+    const coarse = new Set();
+    for (let seed = 1; seed <= 12; seed++) {
+      const choice = coldAlignedViewport(header, 500, mulberry32(seed), xAt);
+      expect(choice).toMatchObject({ filled: 500, documented: 500 });
+      // What it says is what the reader finds.
+      expect(await filledColumns(chart, choice.viewport)).toBe(500);
+      expect(choice.columnWidth).toBe(header.levels[choice.viewport.aligned.level].bucket);
+      if (choice.columnWidth > 200) coarse.add(seed);
+    }
+    expect(coarse.size).toBe(0);
+    // The level first drawn was too coarse for some of those seeds.
+    const levels = header.levels.filter((level) => level.records >= 500);
+    const drawn = Array.from({ length: 12 }, (_, i) => {
+      const random = mulberry32(i + 1);
+      return levels[Math.floor(random() * levels.length)].bucket;
+    });
+    expect(drawn.some((bucket) => bucket > 200)).toBe(true);
+  });
+
+  it("reports a reduced aligned workload when no window is full", async () => {
+    // 256,000 samples, 64 at each even x: the finest level has 4,000 records
+    // in 4,096 buckets, about one in 42 of them empty. It is the only level
+    // with 3,000 records, and no 3,000 of its buckets in a row all hold points.
+    const x = Array.from({ length: 256_000 }, (_, i) => 2 * Math.floor(i / 64));
+    const { chart, header, xAt } = await explicit(x);
+    expect(header.levels.at(-1).records).toBe(4000);
+    expect(header.levels.at(-2).records).toBeLessThan(3000);
+    for (let seed = 1; seed <= 4; seed++) {
+      const choice = coldAlignedViewport(header, 3000, mulberry32(seed), xAt);
+      expect(choice.documented).toBe(3000);
+      expect(choice.filled).toBeLessThan(3000);
+      expect(choice.filled).toBeGreaterThan(2900);
+      expect(await filledColumns(chart, choice.viewport)).toBe(choice.filled);
+    }
+    // At 2,000 columns the next level (2,731 buckets, all filled) will do,
+    // also when the finest was the one drawn.
+    for (let seed = 1; seed <= 8; seed++) {
+      const choice = coldAlignedViewport(header, 2000, mulberry32(seed), xAt);
+      expect(choice.filled).toBe(2000);
+      expect(await filledColumns(chart, choice.viewport)).toBe(2000);
+    }
+    expect(() => coldAlignedViewport(header, 2000, mulberry32(1))).toThrow(/xAt/);
   });
 
   it("cuts a uniform raw viewport of 64 points a column, off the sample grid", () => {

@@ -142,13 +142,19 @@ async function openPage() {
         (viewer.chart.xMax - viewer.chart.xMin) / (viewer.stats.xMax - viewer.stats.xMin),
       exact: viewer.stats.exact,
       pointsInView: viewer.stats.pointsInView,
+      totalPoints: viewer.stats.totalPoints,
       readerRequests: viewer.chart.stats.requests,
       readerBytes: viewer.chart.stats.bytesFetched,
     };
   });
   if (errors.length > 0) throw new Error(`page error: ${errors[0]}`);
-  if (opened.firstPaintMs === null || !opened.exact) {
-    throw new Error("the whole-series view was not answered exactly, so there is no first paint");
+  // `ready` is the first paint of the file's data. Nothing here navigates
+  // before it, so that paint must be the exact whole series: its time is the
+  // one this run reports, and anything else is not that measurement.
+  if (opened.firstPaintMs === null || !opened.exact || opened.pointsInView !== opened.totalPoints) {
+    throw new Error(
+      "the first paint was not the exact whole series, so there is no first-paint time to report",
+    );
   }
   if (opened.columns !== flags.columns || opened.canvasWidth !== flags.columns) {
     throw new Error(
@@ -267,7 +273,7 @@ try {
     const random = mulberry32(flags.seed * 1000 + index * 2 + (kind === "raw" ? 1 : 0));
     const choice =
       kind === "aligned"
-        ? coldAlignedViewport(header, flags.columns, random)
+        ? coldAlignedViewport(header, flags.columns, random, xAt)
         : coldRawViewport(header, flags.columns, random, xAt);
     if (choice.skipped) return { skipped: choice.skipped };
     server.log.reset();
@@ -284,6 +290,7 @@ try {
           exact: answer.exact,
           level: answer.level,
           visiblePoints: answer.visiblePoints,
+          columnsFilled: answer.columns.count.reduce((sum, count) => sum + (count > 0 ? 1 : 0), 0),
           requests: answer.requests,
           bytes: answer.bytesFetched,
           ms: performance.now() - viewedAt,
@@ -298,10 +305,17 @@ try {
     );
     sample.columnWidth =
       choice.columnWidth ?? (choice.viewport.xMax - choice.viewport.xMin) / flags.columns;
-    // For a raw viewport: the points the window was cut to hold.
-    if (choice.points !== undefined) sample.pointsExpected = choice.points;
-    // And the points the measurement is described as reading (64 per column).
-    if (choice.documented !== undefined) sample.pointsDocumented = choice.documented;
+    if (kind === "aligned") {
+      // The columns the window was found to fill, and the number the
+      // measurement is described as reading: every one.
+      sample.columnsExpected = choice.filled;
+      sample.columnsDocumented = choice.documented;
+    } else {
+      // The points the window was cut to hold, and the number the
+      // measurement is described as reading (64 per column).
+      sample.pointsExpected = choice.points;
+      sample.pointsDocumented = choice.documented;
+    }
     const log = dataLog();
     sample.serverRequests = log.requests;
     sample.serverBytes = log.bytes;
@@ -317,21 +331,34 @@ try {
       samples: samples.length,
       modes: [...new Set(samples.map((sample) => sample.mode))],
       // Whether every sample is the measurement its name says: answered in
-      // this mode, exactly, and (raw) holding the points its window was cut
-      // for, which must be the documented 64 per column: a window that repeated
-      // x values made smaller is a reduced workload, not the one described.
+      // this mode, exactly, and holding what its window was chosen for, which
+      // must be what the measurement is described as reading. Raw: 64 points
+      // per column; a window that repeated x values made smaller is a reduced
+      // workload. Aligned: data in every column; a window with empty buckets
+      // (a file with its own x values and gaps in them) reads fewer records.
       asDescribed: samples.every(
         (sample) =>
           sample.mode === mode &&
           sample.exact &&
           (sample.pointsExpected === undefined || sample.visiblePoints === sample.pointsExpected) &&
           (sample.pointsDocumented === undefined ||
-            sample.visiblePoints === sample.pointsDocumented),
+            sample.visiblePoints === sample.pointsDocumented) &&
+          (sample.columnsExpected === undefined ||
+            sample.columnsFilled === sample.columnsExpected) &&
+          (sample.columnsDocumented === undefined ||
+            sample.columnsFilled === sample.columnsDocumented),
       ),
       reducedWorkloadSamples: samples.filter(
         (sample) =>
-          sample.pointsDocumented !== undefined && sample.visiblePoints < sample.pointsDocumented,
+          (sample.pointsDocumented !== undefined &&
+            sample.visiblePoints < sample.pointsDocumented) ||
+          (sample.columnsDocumented !== undefined &&
+            sample.columnsFilled < sample.columnsDocumented),
       ).length,
+      columnsFilled: summarize(
+        samples.map((sample) => sample.columnsFilled),
+        0,
+      ),
       allExact: samples.every((sample) => sample.exact),
       visiblePoints: summarize(
         samples.map((sample) => sample.visiblePoints),

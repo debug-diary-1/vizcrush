@@ -61,6 +61,12 @@ A host that ignores `Range` still works, but costs one download of the whole fil
 `bytesDownloaded` are how a page can tell. A `ByteSource` of your own may report the same through an
 optional `transferred()` method.
 
+`fileSource` holds no handle (there is nothing to close) and pins the file it first saw: device,
+inode, size and modification time are compared on every read, on the handle the bytes came from. A
+file replaced by another (an atomic rebuild), truncated, extended or written in place fails with
+"changed while it was open"; open it again. It cannot see a rewrite in place that keeps the size and
+leaves the modification time as it was.
+
 ### What `httpSource` checks
 
 - **Memory.** A response is judged by its headers before any of its body is read, and the body is
@@ -69,7 +75,8 @@ optional `transferred()` method.
   (default 1 GiB, `Infinity` for none): `httpSource(url, undefined, { maxWholeFileBytes: 64 * 2 ** 20 })`.
   Above it the source fails with an error that says the host does not support range requests and
   how large the file is.
-- **One revision.** The `ETag` of the first response (else its `Last-Modified`) is remembered. A
+- **One revision.** The `ETag` of the first response read to its end (else its `Last-Modified`) is
+  remembered; a probe that fails before that pins nothing, so `open` can simply be tried again. A
   later response that carries another one fails with "changed while it was open", and nothing of it
   is mixed with blocks already read; open the file again. Same-origin and outside browsers, later
   range requests also carry the validator in `If-Range` (a strong `ETag` or a date), so a host that
@@ -103,10 +110,11 @@ least recently used first out); `prefetch(viewport)` warms the cache for a neigh
 both calls take an `AbortSignal`.
 
 A file that contradicts itself is refused, at `open` (a header over 64 MiB, sections that overlap,
-start inside the header or run past the end of the file) or by the `view` that meets the damage
-(level records or directory entries out of order, a point index outside the series, a value that
-is not finite in a record or in the raw columns). `httpSource` refuses a `206` whose `Content-Range`
-or body is not the range it asked for.
+start inside the header or run past the end of the file, extremes the wrong way round, a last `x`
+that overflows) or by the `view` that meets the damage (level records or directory entries out of
+order, a point index outside the series, a value that is not finite in a record or in the raw
+columns, raw `x` that decreases). `httpSource` refuses a `206` whose `Content-Range` or body is not
+the range it asked for.
 
 ## Building a file
 

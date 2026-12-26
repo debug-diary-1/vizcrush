@@ -387,6 +387,57 @@ fn unknown_keys_are_ignored_everywhere() {
 }
 
 #[test]
+fn a_uniform_header_whose_last_x_overflows_is_rejected() {
+    let pad = BuildOptions {
+        meta: Some(vec![("pad".into(), "x".repeat(120))]),
+        ..BuildOptions::default()
+    };
+    let file_of =
+        |count: usize| uniform_file(&series(count, 4, Dtype::F64), Dtype::F64, 0.0, 1.0, &pad);
+    let with_x = |file: &[u8], start: &str, step: &str| {
+        let to = format!("\"start\":{start},\"step\":{step}");
+        with_header(file, |text| text.replacen("\"start\":0,\"step\":1", &to, 1))
+    };
+    // start + (count - 1) * step, one multiply and one add in doubles.
+    let last = |count: u64, start: f64, step: f64| start + (count - 1) as f64 * step;
+
+    // Three points from -1e308 in steps of 1e308: every field is finite,
+    // the last x is not.
+    assert!(last(3, -1e308, 1e308).is_infinite());
+    let bad = with_x(&file_of(3), "-1e308", "1e308");
+    let message = Reader::open(bad.as_slice()).err().unwrap().to_string();
+    assert!(message.contains("last x"), "{message}");
+    assert!(message.contains("not finite"), "{message}");
+    poke(&bad);
+    // The same two fields with two points are a valid series: -1e308, 0.
+    assert_eq!(last(2, -1e308, 1e308), 0.0);
+    let good = with_x(&file_of(2), "-1e308", "1e308");
+    let mut reader = Reader::open(good.as_slice()).unwrap();
+    assert_eq!(reader.read_x(0, 2).unwrap(), vec![-1e308, 0.0]);
+    let whole = reader.view(-1e308, 1e307, 2, None).unwrap();
+    assert!(whole.x.iter().all(|x| x.is_finite()), "{:?}", whole.x);
+    // The largest step there is, two points: still finite.
+    let good = with_x(&file_of(2), "-1e308", "1.7976931348623157e308");
+    assert!(Reader::open(good.as_slice()).is_ok());
+
+    // The product is finite and the sum is not.
+    assert!(last(3, 1e308, 4e307).is_infinite());
+    let bad = with_x(&file_of(3), "1e308", "4e307");
+    assert!(Reader::open(bad.as_slice()).is_err());
+    // One step fewer fits.
+    assert!(last(2, 1e308, 4e307).is_finite());
+    assert!(Reader::open(with_x(&file_of(2), "1e308", "4e307").as_slice()).is_ok());
+    // A long series: the last of 700 points decides, not the first few.
+    assert!(last(700, 0.0, 2.5e305).is_finite());
+    assert!(Reader::open(with_x(&file_of(700), "0", "2.5e305").as_slice()).is_ok());
+    assert!(last(700, 0.0, 2.6e305).is_infinite());
+    assert!(Reader::open(with_x(&file_of(700), "0", "2.6e305").as_slice()).is_err());
+    // One point, or none: there is no step to take.
+    assert!(Reader::open(with_x(&file_of(1), "1e308", "1e308").as_slice()).is_ok());
+    assert!(Reader::open(with_x(&file_of(0), "1e308", "1e308").as_slice()).is_ok());
+}
+
+#[test]
 fn corrupt_explicit_records_give_errors() {
     let file = explicit_sample();
     let header = open(&file).header().clone();

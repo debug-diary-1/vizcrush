@@ -370,6 +370,60 @@ describe("raw columns with a value no writer could have written", () => {
   });
 });
 
+describe("raw x that the edge search looks at", () => {
+  test("the bot's two-point file: a NaN at the edge is an error, not a shorter exact answer", async () => {
+    const bytes = buildChartFile({ x: Float64Array.of(0, 1), y: Float64Array.of(1, 2) });
+    const good = await open(bytes);
+    expect((await good.view({ xMin: 0, xMax: 2, width: 1 })).visiblePoints).toBe(2);
+    for (const value of [NaN, Infinity, -Infinity]) {
+      const damaged = bytes.slice();
+      new DataView(damaged.buffer).setFloat64(
+        (good.header as ExplicitHeader).x.offset + 8,
+        value,
+        true,
+      );
+      const file = await open(damaged);
+      await expect(file.view({ xMin: 0, xMax: 2, width: 1 }), String(value)).rejects.toThrow(
+        new RegExp(`^vzc: corrupt file: x\\[1\\] is ${value}`),
+      );
+    }
+  });
+
+  test("single probes of a long search, and its last chunk", async () => {
+    // One x for every point: no levels, so every viewport is a search in raw x.
+    const n = 50_000;
+    const bytes = buildChartFile({ x: new Float64Array(n).fill(7), y: new Float64Array(n) });
+    const good = await open(bytes);
+    expect(good.header.levels).toEqual([]);
+    const viewport = { xMin: 6, xMax: 8, width: 4 };
+    expect((await good.view(viewport, { rawLimit: 1e9 })).visiblePoints).toBe(n);
+    const damage = (index: number, value: number): Promise<ChartFile> => {
+      const damaged = bytes.slice();
+      new DataView(damaged.buffer).setFloat64(
+        (good.header as ExplicitHeader).x.offset + 8 * index,
+        value,
+        true,
+      );
+      return open(damaged);
+    };
+    // The first probe of a search over [0, n) is the middle; the search for
+    // the left edge then ends in [0, 3125), the one for the right edge near n.
+    for (const [index, value, reason] of [
+      [25_000, NaN, /x\[25000\] is NaN/],
+      [25_000, -Infinity, /x\[25000\] is -Infinity/],
+      [12_500, Infinity, /x\[12500\] is Infinity/],
+      [100, NaN, /x\[100\] is NaN after 7/],
+      [100, 6.5, /x\[101\] is 7 after|x\[100\] is 6\.5 after 7/],
+      [n - 1, NaN, /x\[49999\] is NaN after 7/],
+    ] as const) {
+      const file = await damage(index, value);
+      await expect(file.view(viewport, { rawLimit: 1e9 }), `${index} ${value}`).rejects.toThrow(
+        reason,
+      );
+    }
+  });
+});
+
 describe("raw columns read in pieces: damage in a later piece", () => {
   // Buckets too wide for the columns: the viewport is read raw, 65,536 points at a time.
   const y = fixture("uniform-f64", 300_000, 61).y as Float64Array;
@@ -460,6 +514,55 @@ describe("header limits", () => {
       );
       expect(text, String(reason)).toMatch(reason);
     }
+  });
+
+  test("a uniform series whose last x overflows is refused; the two-point one is kept", async () => {
+    // The fields are finite each; -1e308 + 2 * 1e308 is not.
+    const set = (t: string): string =>
+      t.replace('"start":-1e+300,"step":1e+300', '"start":-1e308,"step":1e308');
+    const three = buildChartFile({
+      y: Float64Array.of(1, 2, 3),
+      xStart: -1e300,
+      xStep: 1e300,
+      meta: { pad: "xxxxxxxx" },
+    });
+    expect((await open(three)).xMax).toBe(1e300);
+    await expect(open(withHeader(three, set))).rejects.toThrow(
+      /the last x, x\.start \+ 2 \* x\.step, is not finite/,
+    );
+    const two = buildChartFile({
+      y: Float64Array.of(1, 2),
+      xStart: -1e300,
+      xStep: 1e300,
+      meta: { pad: "xxxxxxxx" },
+    });
+    const file = await open(withHeader(two, set));
+    expect([file.xMin, file.xMax]).toEqual([-1e308, 0]);
+    expect((await file.view({ xMin: -1e308, xMax: 1e307, width: 2 })).visiblePoints).toBe(2);
+    // An empty series has no last x to overflow.
+    const none = buildChartFile({ y: new Float64Array(0), xStart: 0, xStep: 1 });
+    const empty = await open(withHeader(none, (t) => t.replace('"step":1', '"step":9')));
+    expect(empty.count).toBe(0);
+    // Many points: the product alone overflows.
+    await expect(
+      open(withHeader(good, (t) => t.replace('"start":0,"step":1', '"start":0,"step":1e307'))),
+    ).rejects.toThrow(/the last x, x\.start \+ 299 \* x\.step, is not finite/);
+  });
+
+  test("extremes the wrong way round are refused; equal ones are a constant series", async () => {
+    const two = buildChartFile({ x: Float64Array.of(0, 1), y: Float64Array.of(1, 2) });
+    await expect(
+      open(withHeader(two, (t) => t.replace('"min":0,"max":1', '"min":1,"max":0'))),
+    ).rejects.toThrow(/x\.min 1 is above x\.max 0/);
+    await expect(
+      open(withHeader(two, (t) => t.replace('"min":1,"max":2', '"min":2,"max":1'))),
+    ).rejects.toThrow(/y\.min 2 is above y\.max 1/);
+    const uniform = buildChartFile({ y: Float64Array.of(1, 2) });
+    await expect(
+      open(withHeader(uniform, (t) => t.replace('"min":1,"max":2', '"min":2,"max":1'))),
+    ).rejects.toThrow(/y\.min 2 is above y\.max 1/);
+    const flat = await open(buildChartFile({ x: Float64Array.of(5, 5), y: Float64Array.of(3, 3) }));
+    expect([flat.xMin, flat.xMax, flat.yMin, flat.yMax]).toEqual([5, 5, 3, 3]);
   });
 
   test("buckets, counts and lengths that cannot be", async () => {
@@ -602,6 +705,10 @@ describe("httpSource: one revision of the file, and bounded memory", () => {
     /** The body: bytes, or a number of zero bytes sent 64 KiB at a time. */
     body?: Uint8Array | number;
     cors?: boolean;
+    /** The body breaks off (a connection reset) instead of arriving, once `until` settles. */
+    broken?: boolean;
+    /** The body waits for this before it arrives or breaks off. */
+    until?: Promise<void>;
   };
 
   /**
@@ -636,7 +743,9 @@ describe("httpSource: one revision of the file, and bounded memory", () => {
         let left = typeof content === "number" ? content : content.length;
         const stream = new ReadableStream<Uint8Array>(
           {
-            pull(controller) {
+            async pull(controller) {
+              await changed.until;
+              if (changed.broken) return controller.error(new Error("connection reset"));
               if (left === 0) return controller.close();
               const size = Math.min(left, 65536);
               const at = (typeof content === "number" ? content : content.length) - left;
@@ -872,6 +981,72 @@ describe("httpSource: one revision of the file, and bounded memory", () => {
     );
     expect(calls[1].cancelled).toBe(true);
     expect(calls[1].pulled).toBeLessThanOrEqual(4 * 65536);
+  });
+
+  test("a first probe whose body fails pins nothing: the retry may meet a newer file", async () => {
+    let tag = '"rev-1"';
+    let current = bytes;
+    const calls = serve(
+      () => current,
+      () => ({ ETag: tag }),
+      (index) => (index === 0 ? { broken: true } : undefined),
+    );
+    const source = httpSource(url);
+    await expect(ChartFile.open(source)).rejects.toThrow(/connection reset/);
+    // No byte of rev-1 reached the reader. The file is rebuilt, larger, and opened again.
+    tag = '"rev-2"';
+    current = buildChartFile({ y: fixture("uniform-i32", 400_100, 6).y });
+    const file = await ChartFile.open(source);
+    expect(file.count).toBe(400_100);
+    await file.view(viewport);
+    // Nothing of the failed attempt was sent back, and rev-2 is what is pinned now.
+    expect(calls.map((c) => c.ifRange)).toEqual([null, null, '"rev-2"']);
+    tag = '"rev-3"';
+    await expect(file.view({ xMin: 100_000, xMax: 101_000, width: 100 })).rejects.toThrow(
+      /ETag was "rev-2", now "rev-3"/,
+    );
+  });
+
+  test("a failed read does not unpin what a successful one pinned", async () => {
+    // Two reads in flight before anything is pinned: the first one's body
+    // breaks off after the second has been read to its end.
+    let tag = '"rev-1"';
+    let release!: () => void;
+    const until = new Promise<void>((resolve) => (release = resolve));
+    serve(
+      () => bytes,
+      () => ({ ETag: tag }),
+      (index) => (index === 0 ? { broken: true, until } : undefined),
+    );
+    const source = httpSource(url);
+    const failing = source.read(0, 1000);
+    const failed = expect(failing).rejects.toThrow(/connection reset/);
+    expect(await source.read(70_000, 1000)).toEqual(bytes.subarray(70_000, 71_000));
+    release();
+    await failed;
+    expect(await source.size()).toBe(bytes.length);
+    tag = '"rev-2"';
+    await expect(source.read(90_000, 1000)).rejects.toThrow(/ETag was "rev-1", now "rev-2"/);
+
+    // The other way round: the read that finishes second finds another
+    // revision pinned, and is refused although its own body was complete.
+    let slow!: () => void;
+    const held = new Promise<void>((resolve) => (slow = resolve));
+    tag = '"rev-1"';
+    serve(
+      () => bytes,
+      () => ({}),
+      (index) =>
+        index === 0
+          ? { headers: { ETag: '"rev-1"' }, until: held }
+          : { headers: { ETag: '"rev-2"' } },
+    );
+    const second = httpSource(url);
+    const early = second.read(0, 1000);
+    const late = expect(early).rejects.toThrow(/ETag was "rev-2", now "rev-1"/);
+    await second.read(70_000, 1000);
+    slow();
+    await late;
   });
 
   test("the whole-file fallback has a size limit", async () => {

@@ -121,16 +121,13 @@ export function httpSource(
     bytesDownloaded += bytes;
   };
 
-  /** Remember the first response's validator; refuse a later one that differs. */
+  /**
+   * Refuse a response that names another revision than the one pinned. Until
+   * a response has been read to its end nothing is pinned, and nothing is
+   * refused: a first probe whose body fails leaves no trace, so a retry may
+   * meet a newer file.
+   */
   const sameFile = (response: Response, becauseOfIfRange = false): void => {
-    const now = validatorOf(response);
-    if (validator === undefined) {
-      validator = now ?? null;
-      // If-Range takes a strong entity tag or a date. Cross-origin it would
-      // force a preflight that hosts need not allow, so it is not sent there.
-      if (now && response.type !== "cors" && !now.value.startsWith("W/")) ifRange = now.value;
-      return;
-    }
     const seen = validator && response.headers.get(validator.header);
     if (validator && (seen ? !sameRevision(seen, validator.value) : becauseOfIfRange)) {
       void response.body?.cancel().catch(() => {});
@@ -139,6 +136,28 @@ export function httpSource(
           `now ${seen ?? "not sent, and the range request was answered with the whole file"}); open it again`,
       );
     }
+  };
+
+  /**
+   * Pin the revision and size of a response that was read to its end. A
+   * response that finished first may have pinned them already: then this one
+   * must agree, like any later one.
+   */
+  const pin = (response: Response, size: number | undefined, becauseOfIfRange = false): void => {
+    sameFile(response, becauseOfIfRange);
+    if (size !== undefined && total !== undefined && size !== total) {
+      throw new Error(
+        `vzc: ${url} answered with a file of ${size} bytes, which had ${total} before (did it change?)`,
+      );
+    }
+    if (validator === undefined) {
+      const now = validatorOf(response);
+      validator = now ?? null;
+      // If-Range takes a strong entity tag or a date. Cross-origin it would
+      // force a preflight that hosts need not allow, so it is not sent there.
+      if (now && response.type !== "cors" && !now.value.startsWith("W/")) ifRange = now.value;
+    }
+    total = size ?? total;
   };
 
   const request = async (
@@ -190,8 +209,8 @@ export function httpSource(
         count,
       );
       if (known !== undefined && body.length !== known) throw resized(`${body.length}`);
+      pin(response, body.length, conditional);
       whole = body;
-      total = body.length;
       return whole.subarray(offset, offset + length);
     }
     const range = /\/(\d+)\s*$/.exec(contentRange ?? "");
@@ -205,6 +224,7 @@ export function httpSource(
       throw refusal(`answered HTTP ${response.status} ${response.statusText}`);
     }
     sameFile(response);
+    let fileSize = total;
     // A 206 may carry any range the server liked. Only the one asked for,
     // cut short by nothing but the end of the file, is an answer; and that
     // is settled from the headers, before any of the body is read.
@@ -226,7 +246,7 @@ export function httpSource(
       if (first !== offset || last + 1 !== end) {
         throw refusal(`answered ${asked} with Content-Range "${contentRange}"`);
       }
-      total = size;
+      fileSize = size;
       expected = end - offset;
     } else if (total !== undefined) {
       expected = Math.min(length, total - offset);
@@ -245,6 +265,7 @@ export function httpSource(
       count,
     );
     if (exact && body.length !== expected) throw wrongLength(`${body.length}`);
+    pin(response, fileSize);
     return body;
   };
 
@@ -271,10 +292,10 @@ export function httpSource(
           `vzc: cannot learn the size of ${url} (no Content-Range, no Content-Length)`,
         );
       }
-      sameFile(response);
-      total = Number(length);
+      pin(response, Number(length));
     }
-    return total;
+    // Pinned by the probe, by the HEAD, or by a read that finished meanwhile.
+    return total!;
   };
 
   return {

@@ -842,14 +842,27 @@ export class ChartFile {
     target: number,
     io: Io,
   ): Promise<number> {
+    // A value that is not finite is damage (spec 2.3), and NaN is on neither
+    // side of the target: every x the search looks at is checked, so that one
+    // at the edge cannot be left out of an answer called exact.
+    const sound = (value: number, index: number, before: number): void => {
+      if (!Number.isFinite(value) || value < before) {
+        throw new Error(
+          `vzc: corrupt file: x[${index}] is ${value}` +
+            (before > -Infinity ? ` after ${before}` : ""),
+        );
+      }
+    };
     while (hi - lo > SEARCH_CHUNK) {
       const mid = Math.floor((lo + hi) / 2);
       const probe = await this.bytes(h.x.offset + mid * 8, 8, io);
-      if (new DataView(probe.buffer, probe.byteOffset, 8).getFloat64(0, true) < target)
-        lo = mid + 1;
+      const value = new DataView(probe.buffer, probe.byteOffset, 8).getFloat64(0, true);
+      sound(value, mid, -Infinity);
+      if (value < target) lo = mid + 1;
       else hi = mid;
     }
     const x = typedView(await this.bytes(h.x.offset + lo * 8, (hi - lo) * 8, io), Float64Array);
+    for (let i = 0, before = -Infinity; i < x.length; before = x[i++]) sound(x[i], lo + i, before);
     return lo + partition(x.length, (i) => x[i] < target);
   }
 

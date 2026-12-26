@@ -20,6 +20,8 @@ target/release/vzc build --y seismic.i32 --dtype i32 --start 1672531200.008393 -
   --meta "name=CI.PASC.10.HHZ" --meta kind=recording --meta xUnit=s --meta xEpoch=unix -o seismic.vzc
 ```
 
+To replace a file that is already being served, add `--verify`: the new file is checked before it is renamed over the old one, and the old one stays if the check fails.
+
 ## What is exact
 
 The chart has one pixel column per device pixel. Each wheel notch moves one step along the file's ladder of levels (1.33× or 1.5×) and each pan moves by whole columns, so for an evenly sampled series the viewport on screen is always one the reader answers exactly: an aligned viewport on a stored level, or, below the finest level, the raw points.
@@ -62,10 +64,10 @@ const viewer = mountViewer(document.getElementById("chart"), {
   source: { url: "sample.vzc" }, // or { file }, { bytes }, { chart }
   onStats(stats) {},
 });
-await viewer.ready; // the first exact whole-series picture is on the canvas
+await viewer.ready; // the file's data is on the canvas
 ```
 
-`ready` and `open(source)` settle against their own source: they resolve when that source's whole-series picture is drawn (at once for a file with no points), reject with the error that stopped the file from opening, and reject with a `ViewerSupersededError` (`error.name`) when another source is opened or `destroy()` is called first. They never resolve on another source's picture. Opening another source also cancels the download of the one it replaces.
+`ready` and `open(source)` settle against their own source: they resolve at the first paint of that source's data, which is the whole series unless the user zoomed or panned while the file was still opening (at once for a file with no points), reject with the error that stopped the file from opening, and reject with a `ViewerSupersededError` (`error.name`) when another source is opened or `destroy()` is called first. They never resolve on another source's picture. Opening another source also cancels the download of the one it replaces.
 
 Colours come from CSS custom properties on the container: `--vzc-bg`, `--vzc-ink`, `--vzc-muted`, `--vzc-grid`, `--vzc-line`, `--vzc-accent`. The full list of options, methods and events is in [`benchmarks/pyramid/try-it/README.md`](../../benchmarks/pyramid/try-it/README.md), which also builds the module into a folder that needs no bundler.
 

@@ -84,6 +84,10 @@ def read_day(zipped):
     return rows[:, 0], rows[:, 1], rows[:, 2]
 
 
+def today():
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
 def write_json(path, value):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -169,6 +173,8 @@ def main():
     }
 
     def fetched():
+        if state.get("stoppedBefore"):  # the next day had not happened yet
+            return True
         return state["daysDone"] >= args.days or bool(args.trades and state["count"] >= args.trades)
 
     present = [done or os.path.exists(path + ".partial") for done, path in zip(renamed, columns)]
@@ -195,6 +201,13 @@ def main():
     while not fetched():
         day = first_day + dt.timedelta(days=state["daysDone"])
         key = f"data/spot/daily/aggTrades/{args.symbol}/{args.symbol}-aggTrades-{day}.zip"
+        if day > today():  # do not ask for, or record as missing, days that have not happened
+            if state["count"] == 0:
+                raise SystemExit(f"{day} has not happened yet: nothing to fetch")
+            print(f"{day} has not happened yet: stopping at {state['count']:,} trades")
+            state["stoppedBefore"] = day.isoformat()
+            write_json(state_path, state)
+            break
         zipped = download(key)
         if zipped is None:
             if state["count"] == 0:

@@ -15,6 +15,8 @@ node benchmarks/pyramid/try-it/build.mjs --data <dir with seismic-10m.i32 and se
 
 `--out` defaults to `out/` beside the script, which git ignores: `sample.vzc` must not be committed. `--samples` and `--max-bytes` change how much of the recording is kept and the size the build refuses to exceed (28,000,000 bytes by default, for hosts that cap a file at 32 MiB; a sample costs 4 bytes plus 21% for the levels). `--no-sample` writes only the two modules. The sample is built with `target/release/vzc` when that binary exists and with the TypeScript builder otherwise; the two write the same bytes.
 
+A build that fails leaves the folder as it was. The files are built in a hidden folder inside `--out` and moved into place after every check has passed; if one of them cannot be moved, the ones already replaced are put back. Each file is replaced by a rename, so a reader never finds one missing or half written. The three are not replaced in one step: for the few milliseconds the renames take, and after a build that is killed in those milliseconds, a reader can get one new file and one old; run the build again. One build writes to a folder at a time: a second one started on the same `--out` stops with a message, and a lock or a hidden folder left by a build that was killed is cleared by the next (`release.mjs`).
+
 `sample.vzc` carries its provenance in `header.meta`, all strings: `kind` (`recording`), `network`, `station`, `location`, `channel`, `start`, `samplesPerSecond`, `samples`, `samplesFilledByHold`, `yUnit`, `source` and `attribution` (the citations the Southern California Earthquake Data Center asks for). Only the seismic recording is ever bundled.
 
 ## Mounting it in a page
@@ -30,7 +32,7 @@ node benchmarks/pyramid/try-it/build.mjs --data <dir with seismic-10m.i32 and se
       // stats.pointsInView, stats.totalPoints, stats.exact, stats.totalBytes, …
     },
   });
-  await viewer.ready; // the first exact whole-series picture is on the canvas
+  await viewer.ready; // the file's data is on the canvas
 </script>
 ```
 
@@ -60,7 +62,7 @@ The host does not have to support `Range`. If it answers a range request with `2
 
 | Member                  | Meaning                                                                                                      |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `ready`                 | Promise: the first exact whole-series picture of the initial source is drawn                                 |
+| `ready`                 | Promise: the initial source's data is drawn for the first time (see below)                                   |
 | `open(source)`          | Open another file; settles like `ready`, for the source it was given                                         |
 | `generate(points?)`     | Build a series in the browser with `buildChartFile` and open it (labelled as generated); settles like `open` |
 | `reset()`               | Show the whole series                                                                                        |
@@ -71,16 +73,16 @@ The host does not have to support `Range`. If it answers a range request with `2
 | `stats`                 | The stats object (below)                                                                                     |
 | `chart`                 | The open `ChartFile`, or `null`                                                                              |
 | `columns`               | Device-pixel columns of the chart                                                                            |
-| `firstPaintMs`          | Milliseconds from navigation start to the first exact whole-series picture                                   |
+| `firstPaintMs`          | Milliseconds from navigation start to the first exact whole-series picture; `null` until there is one        |
 | `runTrace(seed, steps)` | Replay a seeded pan-and-zoom sequence and return frame and answer timings                                    |
 | `chartfile`             | The reader module (`ChartFile`, `httpSource`, `blobSource`, `bufferSource`, `buildChartFile`)                |
 | `destroy()`             | Cancel requests, reject what is pending, remove listeners and empty the container                            |
 
-`stats` holds `columns`, `pointsInView`, `totalPoints`, `mode` (`aligned`, `raw` or `approximate`), `bucketsPerColumn`, `exact`, `pending` (an exact answer is on its way), `level`, `xMin`, `xMax`, `answerMs`, `lastRequests`, `lastBytes`, `lastFromMemory`, `totalRequests`, `totalBytes`, `wholeFile`, `bytesDownloaded`, `fps` and `firstPaintMs`. `totalBytes` counts the bytes the reader asked for. When the host ignored `Range`, `wholeFile` is true and `bytesDownloaded` is what crossed the network (the size of the file); the HUD then says "whole file downloaded once" in place of the total.
+`stats` holds `columns`, `pointsInView`, `totalPoints`, `mode` (`aligned`, `raw` or `approximate`), `bucketsPerColumn`, `exact`, `pending` (an exact answer is on its way), `failed` (the window on screen could not be read; the next move asks again), `level`, `xMin`, `xMax`, `answerMs`, `lastRequests`, `lastBytes`, `lastFromMemory`, `totalRequests`, `totalBytes`, `wholeFile`, `bytesDownloaded`, `fps` and `firstPaintMs`. `totalBytes` counts the bytes the reader asked for. When the host ignored `Range`, `wholeFile` is true and `bytesDownloaded` is what crossed the network (the size of the file); the HUD then says "whole file downloaded once" in place of the total.
 
 ### How the promises settle
 
-`ready`, `open()` and `generate()` each belong to one source. They resolve when that source's first whole-series picture is drawn (at once for a file with no points). They reject with the error that stopped the file from opening, which `onError` also receives. And they reject with a `ViewerSupersededError` when another source is opened, or `destroy()` is called, before that picture: they never resolve on another source's picture, and the download of a replaced source is cancelled. `runTrace()` rejects the same way when its source is replaced or the viewer destroyed.
+`ready`, `open()` and `generate()` each belong to one source. They resolve at the first paint of that source's data: the reader's answer for the viewport on screen, which is the whole series unless the user zoomed or panned while the file was still opening (at once for a file with no points). A page that needs the whole series to be on screen checks `stats` or `firstPaintMs`, not `ready`. They reject with the error that stopped the file from opening, which `onError` also receives. And they reject with a `ViewerSupersededError` when another source is opened, or `destroy()` is called, before that picture: they never resolve on another source's picture, and the download of a replaced source is cancelled. `runTrace()` rejects the same way when its source is replaced or the viewer destroyed.
 
 ```js
 import { mountViewer, ViewerSupersededError } from "./viewer.js";

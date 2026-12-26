@@ -18,7 +18,7 @@ const standalone = source.replace(
   importStatement,
   "const ChartFile = null, blobSource = null, bufferSource = null, buildChartFile = null, httpSource = null;",
 );
-const { fitStep, rasterColumns } = await import(
+const { fitStep, padRange, rasterColumns } = await import(
   `data:text/javascript;base64,${Buffer.from(standalone).toString("base64")}`
 );
 
@@ -181,40 +181,127 @@ describe("viewer rasterizer", () => {
   });
 });
 
+describe("values near the largest a double holds", () => {
+  it("pads a range without leaving the numbers there are", () => {
+    expect(padRange(0, 100, 0.06)).toEqual([-6, 106]);
+    const [low, high] = padRange(-1e308, 1e308, 0.06);
+    expect(low).toBeCloseTo(-1.12e308, -306);
+    expect(high).toBeCloseTo(1.12e308, -306);
+    // 1.7e308 and 6% more would be past the largest number: it is kept.
+    expect(padRange(-1.7e308, 1.7e308, 0.06)).toEqual([-Number.MAX_VALUE, Number.MAX_VALUE]);
+  });
+
+  it("draws the same rows as the same series a thousandth the size", () => {
+    // The height of this scale, 2.24e308, is not a number a double holds.
+    const random = mulberry32(11);
+    const width = 300;
+    const rows = 201;
+    const small = [];
+    const huge = [];
+    for (let i = 0; i < 4000; i++) {
+      const column = Math.floor((i / 4000) * width);
+      const value = i === 0 ? -1 : i === 1 ? 1 : random() * 2 - 1;
+      small.push({ column, y: value * 1e305 });
+      huge.push({ column, y: value * 1e308 });
+    }
+    const expected = viewerBitmap(
+      reduce(small, width),
+      width,
+      rows,
+      ...padRange(-1e305, 1e305, 0.06),
+    );
+    const actual = viewerBitmap(reduce(huge, width), width, rows, ...padRange(-1e308, 1e308, 0.06));
+    expect(expected.reduce((sum, pixel) => sum + pixel, 0)).toBeGreaterThan(10_000);
+    expect(differingPixels(expected, actual)).toBeLessThanOrEqual(width);
+    // And over the whole of what a double holds.
+    const full = viewerBitmap(
+      reduce(
+        [
+          { column: 0, y: -Number.MAX_VALUE },
+          { column: 1, y: Number.MAX_VALUE },
+        ],
+        2,
+      ),
+      2,
+      11,
+      -Number.MAX_VALUE,
+      Number.MAX_VALUE,
+    );
+    expect(full[10 * 2]).toBe(1);
+    expect(full[1]).toBe(1);
+    expect(full.reduce((sum, pixel) => sum + pixel, 0)).toBe(11);
+  });
+});
+
 describe("whole-series step", () => {
   // The levels of a file: buckets of 64·2^j and 96·2^j samples.
   const steps = [];
   for (let j = 24; j >= 0; j--) {
-    steps.push({ colX: 96 * 2 ** j, level: steps.length, m: 1 });
-    steps.push({ colX: 64 * 2 ** j, level: steps.length, m: 1 });
+    steps.push({ bucket: 96 * 2 ** j, level: steps.length, m: 1 });
+    steps.push({ bucket: 64 * 2 ** j, level: steps.length, m: 1 });
   }
+  const width = 1000;
+  /** The step for `need` samples a column: `need * width` samples in all. */
+  const fit = (need) => {
+    const count = Math.ceil(need * width);
+    return fitStep(steps, count, count - 1, width);
+  };
 
   it("fills nine tenths of the width with at most 13 buckets a column", () => {
     // From 520 samples a column up: shorter series are read raw by the viewer.
     let worst = 1;
     for (let need = 520; need < 64 * 2 ** 24; need *= 1.0003) {
-      const best = fitStep(steps, need);
-      expect(best.m * best.step.colX).toBeGreaterThanOrEqual(need);
+      const best = fit(need);
+      expect(best.m * best.step.bucket * width).toBeGreaterThanOrEqual(Math.ceil(need * width));
       expect(best.m).toBeLessThanOrEqual(13);
+      expect(best.columns).toBeLessThanOrEqual(width);
       worst = Math.min(worst, best.fill);
     }
     expect(worst).toBeGreaterThanOrEqual(0.9);
   });
 
   it("takes the fewest buckets that fill the width, and one when a level fits", () => {
-    expect(fitStep(steps, 64 * 1024)).toMatchObject({ m: 1, fill: 1 });
-    expect(fitStep(steps, 96 * 512 * 0.95)).toMatchObject({ m: 1, good: true });
+    expect(fit(64 * 1024)).toMatchObject({ m: 1, fill: 1, columns: width });
+    expect(fit(96 * 512 * 0.95)).toMatchObject({ m: 1, good: true });
     // 50,000 samples a column: 9 × 6,144 = 55,296 is the first to reach 90%.
-    const best = fitStep(steps, 50_000);
+    const best = fit(50_000);
     expect(best.m).toBe(9);
-    expect(best.step.colX).toBe(6144);
+    expect(best.step.bucket).toBe(6144);
     expect(best.fill).toBeCloseTo(0.904, 3);
   });
 
   it("returns the fullest choice when none reaches nine tenths, and null without levels", () => {
-    const best = fitStep(steps, 65);
+    const best = fit(65);
     expect(best).toMatchObject({ m: 1, good: false });
-    expect(best.step.colX).toBe(96);
-    expect(fitStep([{ colX: 48, level: -1, m: 1 }], 65)).toBeNull();
+    expect(best.step.bucket).toBe(96);
+    expect(fitStep([{ bucket: 48, level: -1, m: 1 }], 65_000, 64_999, width)).toBeNull();
+  });
+
+  it("keeps the last point inside the width when it lies on a bucket edge", () => {
+    // x from 0 to 64,000 on buckets of 125: the length is 512 buckets, and
+    // the point at 64,000 is alone in bucket 512, the 513th.
+    const level = [{ bucket: 125, level: 0, m: 1 }];
+    const edge = fitStep(level, 64_000, 64_000, 512);
+    expect(edge).toMatchObject({ m: 2, columns: 257 });
+    expect(edge.good).toBe(false);
+    // One x unit shorter and the last point is in bucket 511.
+    expect(fitStep(level, 63_999, 63_999, 512)).toMatchObject({ m: 1, columns: 512 });
+    // An evenly sampled series of the same length counts samples: its last
+    // sample is number 63,999, inside the last bucket.
+    expect(fitStep(level, 64_000, 63_999, 512)).toMatchObject({ m: 1, columns: 512, fill: 1 });
+    // Halving the bucket does not help: two, then four, buckets a column end
+    // on the same edge. Five of the finest is the fullest that holds it.
+    const halves = [
+      { bucket: 125, level: 0, m: 1 },
+      { bucket: 62.5, level: 1, m: 1 },
+      { bucket: 31.25, level: 2, m: 1 },
+    ];
+    expect(fitStep(halves, 64_000, 64_000, 512)).toMatchObject({ m: 5, columns: 410, good: false });
+    // A level of the other family (buckets 1.5 times as wide) does: 13 of
+    // its buckets a column fill 92% of the width.
+    const best = fitStep([...halves, { bucket: 125 / 12, level: 3, m: 1 }], 64_000, 64_000, 512);
+    expect(best).toMatchObject({ m: 13, good: true });
+    expect(best.columns).toBeLessThanOrEqual(512);
+    expect(best.fill).toBeCloseTo(12 / 13, 6);
   });
 });

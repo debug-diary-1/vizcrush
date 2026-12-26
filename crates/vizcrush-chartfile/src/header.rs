@@ -391,6 +391,12 @@ impl Header {
                 if !start.is_finite() || !step.is_finite() || *step <= 0.0 {
                     return format_err("x.start and x.step must be finite and x.step positive");
                 }
+                // Every x of the series is finite (§2.3), the last one
+                // included: the builder's own check, one multiply and one
+                // add in doubles. `n - 1` is below 2^53, so exact.
+                if n > 0 && !(start + (n - 1) as f64 * step).is_finite() {
+                    return format_err("the last x, x.start + (count - 1) * x.step, is not finite");
+                }
             }
             XInfo::Explicit {
                 min,

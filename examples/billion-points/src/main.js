@@ -32,7 +32,7 @@ ready.catch((error) => {
 if (bench) {
   window.__vzc = {
     viewer,
-    /** Resolves after the first exact whole-series paint. */
+    /** Resolves after the first paint of the file's data: the whole series, as nothing navigates before it here. */
     ready,
     /** Milliseconds from navigation start to that paint. */
     get firstPaintMs() {
