@@ -1,0 +1,169 @@
+{
+  "note": "Facts about the benchmark recordings fetched by the scripts in this directory. The data files are never committed; they are written to the directory given with --out.",
+  "generated": "2026-12-26",
+  "datasets": [
+    {
+      "id": "seismic",
+      "script": "fetch-seismic.py",
+      "mode": "uniform",
+      "description": "Southern California Seismic Network, station CI.PASC (Pasadena), location 10, channel HHZ: vertical broadband seismometer, 100 samples per second, raw digitiser counts.",
+      "seedId": "CI.PASC.10.HHZ",
+      "network": "CI",
+      "station": "PASC",
+      "location": "10",
+      "channel": "HHZ",
+      "locationNote": "Location code 10 was chosen because location 00 has no objects for days 55 to 88 of 2023; location 10 has every day.",
+      "start": "2023-01-01T00:00:00.008393Z",
+      "startEpochSeconds": 1672531200.008393,
+      "startEpochNanoseconds": 1672531200008393000,
+      "stepSeconds": 0.01,
+      "yUnit": "counts (raw digitiser output, instrument response not removed)",
+      "files": [
+        {
+          "file": "seismic-10m.i32",
+          "dtype": "int32 little-endian",
+          "samples": 10000000,
+          "bytes": 40000000,
+          "durationSeconds": 100000.0,
+          "yMin": -9701,
+          "yMax": 17707,
+          "gapsFilled": 0,
+          "samplesFilledByHold": 0,
+          "overlaps": 0,
+          "overlapSamplesDropped": 0,
+          "sha256": "75e1d64acb92f5ec60db41ece2820c47d5c052728f21f306d6d676a74e7ae168"
+        },
+        {
+          "file": "seismic-100m.i32",
+          "dtype": "int32 little-endian",
+          "samples": 100000000,
+          "bytes": 400000000,
+          "durationSeconds": 1000000.0,
+          "yMin": -24629897,
+          "yMax": 25412763,
+          "gapsFilled": 4,
+          "samplesFilledByHold": 2585,
+          "overlaps": 0,
+          "overlapSamplesDropped": 0,
+          "sha256": "e69d478eebc1c462af7d18532290fad0a7c37103e22b9b450a59e02511dc730a"
+        },
+        {
+          "file": "seismic-1b.i32",
+          "dtype": "int32 little-endian",
+          "samples": 1000000000,
+          "bytes": 4000000000,
+          "durationSeconds": 10000000.0,
+          "yMin": -24629897,
+          "yMax": 25412763,
+          "gapsFilled": 106,
+          "samplesFilledByHold": 102885,
+          "overlaps": 0,
+          "overlapSamplesDropped": 0,
+          "sha256": "2a07812c5c03f9716bbd284adbcf781f05c3c8e90c401fdc3c4a67066a90e7e2"
+        }
+      ],
+      "gapPolicy": "Every miniSEED trace is placed on one global sample grid: index = round((trace start - stream start) / 0.01 s), samples inside a trace are taken as evenly spaced. If a trace starts after the write cursor (a gap, including a missing day), the gap is filled by repeating the last written value. If a trace starts before the cursor (an overlap), its overlapping head is dropped and the samples already written are kept. Nothing else is altered: values are the raw digitiser counts as decoded by ObsPy.",
+      "gapSummary": {
+        "gaps": 106,
+        "samplesFilledByHold": 102885,
+        "longestGapSamples": 42396,
+        "longestGapIndex": 213504895,
+        "overlaps": 0,
+        "missingDays": 0,
+        "maxTimingResidualSeconds": 2e-6,
+        "fullList": "seismic.json, written next to the data"
+      },
+      "extremes": {
+        "min": {
+          "value": -24629897,
+          "index": 48554733,
+          "time": "2023-01-06T14:52:27.338393Z"
+        },
+        "max": {
+          "value": 25412763,
+          "index": 48555338,
+          "time": "2023-01-06T14:52:33.388393Z"
+        },
+        "note": "Both lie in a transient of about one minute that is in the source data as recorded. Its cause was not investigated; the typical signal is a few thousand counts."
+      },
+      "source": {
+        "bucket": "s3://scedc-pds",
+        "url": "https://scedc-pds.s3.amazonaws.com/",
+        "keyPattern": "continuous_waveforms/2023/2023_DDD/CIPASC_HHZ10_2023DDD.ms",
+        "firstDay": "2023-01-01",
+        "lastDay": "2023-04-26",
+        "objects": 116,
+        "downloadBytes": 1360423936,
+        "format": "miniSEED, one object per channel per UTC day, decoded with ObsPy 1.5.2"
+      },
+      "citation": {
+        "licence": "SCEDC herby grants the non-exclusive, royalty free, non-transferable, worldwide right and license to use, reproduce and publicly display in all media public data from the Southern California Seismic Network. Please cite the SCEDC (doi:10.7909/C3WD3xH1) and SCSN (doi:10.7914/SN/CI) for any research publications using this data.",
+        "licenceSource": "Quoted from the dataset's entry in the Registry of Open Data on AWS (https://registry.opendata.aws/southern-california-earthquakes/, read from datasets/southern-california-earthquakes.yaml in github.com/awslabs/open-data-registry on 2026-12-26).",
+        "network": "California Institute of Technology and United States Geological Survey Pasadena (1926): Southern California Seismic Network. International Federation of Digital Seismograph Networks. Dataset/Seismic Network. doi:10.7914/SN/CI",
+        "dataCenter": "SCEDC (2013): Southern California Earthquake Data Center. Caltech. Dataset. doi:10.7909/C3WD3xH1",
+        "note": "The two DOIs are the ones the licence names. The full reference wording above is as recalled from the SCEDC citation page (https://scedc.caltech.edu/about/citation.html), which was not reachable from the machine that wrote this file: check it there before publishing."
+      }
+    },
+    {
+      "id": "ticks",
+      "script": "fetch-ticks.py",
+      "mode": "explicit",
+      "description": "Binance spot BTCUSDT aggregated trades: one row per aggregated trade, irregular in time, many rows sharing a millisecond.",
+      "symbol": "BTCUSDT",
+      "dateRange": {
+        "firstDay": "2024-01-01",
+        "lastDay": "2024-02-16",
+        "days": 47
+      },
+      "count": 60645163,
+      "duplicates": 28312564,
+      "duplicatesNote": "Rows whose timestamp equals the previous row's. They are kept: the file is nondecreasing, not strictly increasing.",
+      "distinctTimestamps": 32332599,
+      "rowsOutOfOrderInSource": 0,
+      "aggTradeId": {
+        "first": 2807759891,
+        "last": 2868405053,
+        "gaps": 0
+      },
+      "timestampUnitInSource": "milliseconds on every day fetched (Binance spot files switch to microseconds on 2025-01-01; the script detects that and divides by 1000)",
+      "missingDays": [],
+      "files": [
+        {
+          "file": "ticks-btcusdt.x.f64",
+          "dtype": "float64 little-endian",
+          "unit": "milliseconds since 1970-01-01T00:00:00Z",
+          "bytes": 485161304,
+          "first": 1704067200000.0,
+          "last": 1708127999999.0,
+          "firstIso": "2024-01-01T00:00:00.000Z",
+          "lastIso": "2024-02-16T23:59:59.999Z",
+          "nondecreasing": true,
+          "sha256": "4a4f419340eab75af43778906e887d49af3779430fd808a22cfefb5d7c53cf4c"
+        },
+        {
+          "file": "ticks-btcusdt.y.f64",
+          "dtype": "float64 little-endian",
+          "unit": "price in quote currency (USDT for BTCUSDT)",
+          "bytes": 485161304,
+          "min": 38555.0,
+          "max": 52816.62,
+          "sha256": "9b35b0b70e8277f2c10042f594de2291e5afd06d0a5f1dd17335ff60942f650c"
+        }
+      ],
+      "source": {
+        "site": "https://data.binance.vision",
+        "base": "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision",
+        "keyPattern": "data/spot/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-YYYY-MM-DD.zip",
+        "objects": 47,
+        "columns": "aggTradeId, price, quantity, firstTradeId, lastTradeId, timestamp, isBuyerMaker, isBestMatch (price and timestamp are used)",
+        "checksums": "every zip matched its published .CHECKSUM (SHA-256)"
+      },
+      "licence": {
+        "name": "CC BY-NC-SA 4.0, under the Binance Vision Dataset Terms (version 1.1, last updated 2026-12-21)",
+        "url": "https://github.com/binance/binance-public-data/blob/master/TERMS_AND_CONDITIONS.md",
+        "summary": "Non-commercial use only (the terms list academic research, non-monetised educational projects, personal backtesting and non-commercial open-source data science evaluations). Attribute Binance Vision. A redistributed derivative must stay CC BY-NC-SA 4.0. The terms forbid hosting the datasets or derivative data feeds for others; commercial use needs a separate licence from Binance. Read from the terms document on the date this file was written; this summary is not legal advice.",
+        "attribution": "Market data from Binance Vision (https://data.binance.vision)."
+      }
+    }
+  ]
+}

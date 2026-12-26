@@ -1,0 +1,48 @@
+{
+  "benchmark": "file-vs-lttb",
+  "file": {
+    "points": 1000000000,
+    "mode": "uniform",
+    "dtype": "i32"
+  },
+  "data": "real recording",
+  "width": 2000,
+  "node": "v24.24.0",
+  "loadAverage1m": 0.59,
+  "statistic": "file: open plus one aligned view per call on a new reader, median over seeded windows; lttb: median of up to 5 scans of the same visible samples held in memory; scans above 100 million points are not run",
+  "rows": [
+    {
+      "visiblePoints": 8192000,
+      "windows": 15,
+      "outputPoints": 8000,
+      "fileMedianMs": 1.6668280000000095,
+      "fileP95Ms": 7.645142999999997,
+      "fileBytesMedian": 114688,
+      "fileRequestsMedian": 2,
+      "lttbMedianMs": 36.01627899999994,
+      "speedup": 21.607675776984628
+    },
+    {
+      "visiblePoints": 98304000,
+      "windows": 15,
+      "outputPoints": 8000,
+      "fileMedianMs": 1.5847739999990154,
+      "fileP95Ms": 4.360968999999386,
+      "fileBytesMedian": 114688,
+      "fileRequestsMedian": 2,
+      "lttbMedianMs": 403.8697999999995,
+      "speedup": 254.843782141965
+    },
+    {
+      "visiblePoints": 1000000000,
+      "windows": 1,
+      "outputPoints": 7632,
+      "fileMedianMs": 1.2744519999996555,
+      "fileP95Ms": 1.2744519999996555,
+      "fileBytesMedian": 114688,
+      "fileRequestsMedian": 2,
+      "lttbMedianMs": null,
+      "speedup": null
+    }
+  ]
+}

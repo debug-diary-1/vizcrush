@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### `@vizcrush/downsample`
+
+- Adds `index` to `TimeSeriesSessionOptions`: `index: true` (or `index: { blockSize }`) keeps a min/max index beside the ring, and `view()` then returns the exact M4 reduction (first, minimum, maximum and last point of each of `floor((pointBudget - edgeNeighborPoints) / 4)` columns) in time that follows the column count instead of the visible points. Off by default; a session without it behaves and allocates as before.
+- **`ViewportDecisionReason` gains `"index"`,** the `reason` of a viewport the index answered. Only an indexed session returns it, but a `switch` that is exhaustive over the type needs a case for it.
+- `TimeSeriesBufferAccounting` gains the optional `indexCapacityBytes`, present for an indexed session and counted in `totalAccountedCapacityBytes`: about 1.33 bytes per point of capacity at the default block size. An indexed session reserves its linearization scratch only when a viewport first takes the unindexed path.
+- The worker protocol, `TimeSeriesWorkerClient` and `installTimeSeriesWorkerHost` are unchanged. A worker entry opts in where it constructs its session.
+
 ## `core` is the default MCP toolset (2026-12-18)
 
 ### `@vizcrush/mcp-server` v3.0.0

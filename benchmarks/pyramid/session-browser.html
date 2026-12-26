@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>TimeSeriesSession index, in the browser</title>
+    <!-- The built packages are served as they are, so the bare specifiers they
+         use for each other are mapped here. -->
+    <script type="importmap">
+      {
+        "imports": {
+          "@vizcrush/core": "/packages/core/dist/index.js",
+          "@vizcrush/downsample/wasm/": "/packages/downsample/wasm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <pre id="log">Run with: node benchmarks/pyramid/run-session-browser.mjs</pre>
+    <script type="module">
+      // The comparison of session-index.bench.mjs, in a browser: the same
+      // generated series, spans, width, budget, seeded fresh windows and
+      // statistics. A browser clock is coarse (5 µs when the page is
+      // cross-origin isolated, 100 µs otherwise), so open the page through
+      // run-session-browser.mjs, which serves it isolated.
+      import { TimeSeriesSession } from "/packages/downsample/dist/session.js";
+
+      const WIDTH_CSS_PIXELS = 2_000;
+      const WARM_UPS = 5;
+      const SAMPLES = 30;
+      const APPEND_POINTS = 10_000;
+      const CACHE_FLUSH_BYTES = 96 * 1024 * 1024;
+      const log = document.getElementById("log");
+      const say = (text) => {
+        log.textContent += `\n${text}`;
+      };
+
+      function generator(seed) {
+        return () => {
+          seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+          return seed / 4_294_967_296;
+        };
+      }
+
+      function summary(samples) {
+        const sorted = [...samples].sort((a, b) => a - b);
+        const middle = Math.floor(sorted.length / 2);
+        return {
+          medianMs:
+            sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2,
+          p95Ms: sorted[Math.ceil(sorted.length * 0.95) - 1],
+          minMs: sorted[0],
+          maxMs: sorted[sorted.length - 1],
+        };
+      }
+
+      window.runSessionBench = async function runSessionBench({
+        points,
+        data = "walk",
+        compileRuns = 40,
+      }) {
+        if (!Number.isSafeInteger(points) || points < APPEND_POINTS) {
+          throw new RangeError(`points must be an integer of at least ${APPEND_POINTS}`);
+        }
+        if (data !== "walk" && data !== "ticks") {
+          throw new RangeError("data must be walk or ticks");
+        }
+        const random = generator(7);
+        // The next `length` points of the series, which continue from `after`.
+        const series = (length, after) => {
+          const x = new Float64Array(length);
+          const y = new Float64Array(length);
+          let time = after.x;
+          let value = after.y;
+          for (let index = 0; index < length; index += 1) {
+            value += random() - 0.5;
+            if (data === "walk") {
+              time += 1;
+              y[index] = value;
+            } else {
+              // Bursts on one timestamp, short gaps, and now and then a long one.
+              const kind = random();
+              if (kind >= 0.999) time += Math.floor(random() * 100_000);
+              else if (kind >= 0.9) time += Math.floor(random() * 200);
+              else if (kind >= 0.35) time += Math.floor(random() * 3);
+              y[index] = Math.round(value * 4) / 4;
+            }
+            x[index] = time;
+          }
+          after.x = time;
+          after.y = value;
+          return { x, y };
+        };
+
+        // Every page of the buffer is written once, here, outside any timed
+        // call: a typed array that was never written is backed by one shared
+        // page of zeros, and reading it would flush nothing.
+        const FLUSH_PAGE_VALUES = 4096 / 8;
+        const flushBuffer = new Float64Array(CACHE_FLUSH_BYTES / 8);
+        for (let index = 0; index < flushBuffer.length; index += FLUSH_PAGE_VALUES) {
+          flushBuffer[index] = 1;
+        }
+        let flushed = 0;
+        const flushCaches = () => {
+          let sum = 0;
+          for (let index = 0; index < flushBuffer.length; index += 1) sum += flushBuffer[index];
+          flushed += sum;
+        };
+        // Time one call per request, after the warm-up requests.
+        const timeViews = async (session, requests, options, flushFirst) => {
+          const samples = [];
+          let result;
+          for (let run = 0; run < requests.length; run += 1) {
+            if (flushFirst) flushCaches();
+            const started = performance.now();
+            result = await session.view(requests[run], options);
+            const elapsed = performance.now() - started;
+            if (run >= WARM_UPS) samples.push(elapsed);
+          }
+          return { ...summary(samples), result };
+        };
+
+        const options = {
+          capacity: points,
+          maxOutputPoints: 8_000,
+          pointsPerPixel: 4,
+          maxIngestionBatchPoints: APPEND_POINTS,
+        };
+        say(`building two sessions of ${points.toLocaleString("en-US")} points`);
+        const indexed = new TimeSeriesSession({ ...options, index: true });
+        const plain = new TimeSeriesSession(options);
+        const tail = { x: -1, y: 0 };
+        const source = series(points, tail);
+        indexed.load(source.x, source.y);
+        plain.load(source.x, source.y);
+
+        const spans = [10_000, 100_000, 1_000_000, 10_000_000, points].filter(
+          (span, position, all) => span <= points && all.indexOf(span) === position,
+        );
+        const windowRandom = generator(20_260_101);
+        // A window is `span` consecutive points; its viewport runs from the
+        // first one's x to the last one's, so equal x at either end can add a
+        // few more.
+        const windows = (span, count) => {
+          const requests = [];
+          for (let run = 0; run < count; run += 1) {
+            const first = Math.floor(windowRandom() * (points - span + 1));
+            requests.push({
+              xMin: source.x[first],
+              xMax: source.x[first + span - 1],
+              widthCssPixels: WIDTH_CSS_PIXELS,
+            });
+          }
+          return requests;
+        };
+
+        // Which viewports each session has been asked for, by their x range.
+        // A window is fresh for a session the first time only; with few
+        // places a window can be (10,001 points and a span of 10,000 have
+        // two) the draws repeat.
+        const asked = new Map([
+          [indexed, new Set()],
+          [plain, new Set()],
+        ]);
+        const domain = (request) => `${request.xMin}:${request.xMax}`;
+        // Note the requests as asked of the session; how many from `from` on
+        // were not new.
+        const askedBefore = (session, requests, from = requests.length) => {
+          const seen = asked.get(session);
+          let repeats = 0;
+          requests.forEach((request, run) => {
+            if (run >= from && seen.has(domain(request))) repeats += 1;
+            seen.add(domain(request));
+          });
+          return repeats;
+        };
+
+        // Let the engine compile both sessions' code before anything is
+        // timed, on windows of every span that are not used again.
+        say("warming up");
+        for (const span of spans) {
+          const compile = windows(span, compileRuns);
+          askedBefore(indexed, compile);
+          for (const request of compile) await indexed.view(request);
+          const warm = windows(span, WARM_UPS);
+          askedBefore(plain, warm);
+          for (const request of warm) await plain.view(request, { backend: "js" });
+        }
+
+        const views = [];
+        for (const span of spans) {
+          const requests = windows(span, WARM_UPS + SAMPLES);
+          const singleWindow = span === points;
+          // Timed calls on a viewport the session had answered before. None,
+          // unless the series is not much longer than the span.
+          const timedRepeats = Math.max(
+            askedBefore(indexed, requests, WARM_UPS),
+            askedBefore(plain, requests, WARM_UPS),
+          );
+          const distinctWindows = new Set(requests.slice(WARM_UPS).map(domain)).size;
+          // Windows that repeat are timed as the single window is: after a
+          // flush of the caches, so that a call does not find what the same
+          // call left there.
+          const repeatedWindows = singleWindow || timedRepeats > 0;
+          // The same windows again and again, with whatever the last call
+          // left in the caches: the best case, given next to the flushed one.
+          const repeated = repeatedWindows ? await timeViews(indexed, requests, {}, false) : null;
+          const withIndex = await timeViews(indexed, requests, {}, repeatedWindows);
+          // The baseline is asked for the JS backend, as in the Node script, so
+          // the WASM boundary copy is not counted against it.
+          // A row of repeated windows times both sessions under the same
+          // condition: the baseline is flushed before each call as well. The
+          // single window is left as it has always been timed, flushed for
+          // the index only, which if anything counts against the index.
+          const baselineFlushed = repeatedWindows && !singleWindow;
+          const withoutIndex = await timeViews(plain, requests, { backend: "js" }, baselineFlushed);
+          if (
+            withIndex.result.visiblePoints < span ||
+            withIndex.result.visiblePoints !== withoutIndex.result.visiblePoints
+          ) {
+            throw new Error(`expected the same ${span} or more visible points from both sessions`);
+          }
+          views.push({
+            visiblePoints: span,
+            windows: singleWindow
+              ? "one window, caches flushed before each indexed call, baseline calls not flushed"
+              : repeatedWindows
+                ? `${distinctWindows} windows repeated over ${SAMPLES} timed calls, caches flushed before each call of both sessions`
+                : "fresh seeded windows",
+            ...(repeatedWindows && !singleWindow
+              ? { distinctWindows, timedCallsOnRepeatedWindows: timedRepeats, baselineFlushed }
+              : {}),
+            indexMedianMs: withIndex.medianMs,
+            indexP95Ms: withIndex.p95Ms,
+            indexMinMs: withIndex.minMs,
+            indexMaxMs: withIndex.maxMs,
+            ...(repeated
+              ? { indexRepeatedMedianMs: repeated.medianMs, indexRepeatedP95Ms: repeated.p95Ms }
+              : {}),
+            baselineMedianMs: withoutIndex.medianMs,
+            baselineP95Ms: withoutIndex.p95Ms,
+            speedup: withoutIndex.medianMs / withIndex.medianMs,
+            indexOutputPoints: withIndex.result.x.length,
+            baselineOutputPoints: withoutIndex.result.x.length,
+            indexReason: withIndex.result.reason,
+            baselineReason: withoutIndex.result.reason,
+            indexBackend: withIndex.result.backend,
+            baselineBackend: withoutIndex.result.backend,
+          });
+          say(
+            `${span.toLocaleString("en-US")} visible: ${withIndex.medianMs.toFixed(3)} ms with the index, ` +
+              `${withoutIndex.medianMs.toFixed(1)} ms without`,
+          );
+        }
+
+        // Appends run after the views and continue the series, so both rings wrap.
+        const appendSamples = { indexed: [], plain: [] };
+        for (let run = 0; run < WARM_UPS + SAMPLES; run += 1) {
+          const batch = series(APPEND_POINTS, tail);
+          for (const [name, session] of [
+            ["indexed", indexed],
+            ["plain", plain],
+          ]) {
+            const started = performance.now();
+            session.append(batch.x, batch.y);
+            const elapsed = performance.now() - started;
+            if (run >= WARM_UPS) appendSamples[name].push(elapsed);
+          }
+        }
+
+        const indexedBytes = indexed.state.bufferBytes;
+        const plainBytes = plain.state.bufferBytes;
+        return {
+          benchmark: "session-index",
+          data:
+            data === "walk"
+              ? "generated random walk, x = 0..points-1"
+              : "generated random walk on irregular x with repeated values",
+          points,
+          widthCssPixels: WIDTH_CSS_PIXELS,
+          pointsPerPixel: options.pointsPerPixel,
+          maxOutputPoints: options.maxOutputPoints,
+          compileRuns,
+          warmUps: WARM_UPS,
+          samples: SAMPLES,
+          statistic:
+            "median and 95th percentile of single calls, each on a viewport not asked for before" +
+            (views.some((view) => view.distinctWindows !== undefined)
+              ? " (except in the rows whose `windows` says they repeat: the series is too short for that many places)"
+              : "") +
+            "; speedup is the ratio of medians",
+          crossOriginIsolated: globalThis.crossOriginIsolated === true,
+          userAgent: navigator.userAgent,
+          views,
+          append: {
+            points: APPEND_POINTS,
+            indexMs: summary(appendSamples.indexed).medianMs,
+            baselineMs: summary(appendSamples.plain).medianMs,
+          },
+          memory: {
+            indexCapacityBytes: indexedBytes.indexCapacityBytes,
+            indexBytesPerPoint: indexedBytes.indexCapacityBytes / points,
+            indexedTotalAccountedCapacityBytes: indexedBytes.totalAccountedCapacityBytes,
+            baselineTotalAccountedCapacityBytes: plainBytes.totalAccountedCapacityBytes,
+          },
+          checksum: flushed,
+        };
+      };
+      window.sessionBenchReady = true;
+    </script>
+  </body>
+</html>
