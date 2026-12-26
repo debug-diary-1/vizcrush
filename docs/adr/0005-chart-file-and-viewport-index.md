@@ -119,19 +119,19 @@ conformance script and the test suites are the committed checks. The referee
 scored the tree twice, before and after the speed pass on the session index and
 the reader hardening, with identical counts.
 
-| #   | Result                                                                                                                                                                                | Verdict                |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| 1   | 0 differing pixels on 6,670 aligned and 4,215 raw viewports of the held-out recordings through the TypeScript reader and 438 through the CLI; 0 on 11,345 viewports of the hard cases | met                    |
-| 2   | 0 violations of either direction on 2,530 approximate viewports; 8% of lit pixels differ on ECG and seismic, 14% on ticks, 0.3% on the cluster trace                                  | met as restated        |
-| 3   | 90× at 10 million visible points and 99× at 20 million in Node; 94× and 86× in Chromium; 58× and 65× on irregular `x` with repeats                                                    | not met                |
-| 4   | Identical on 1,805 held-out and 1,083 hard-case viewports, including after ring appends; an independent fuzz of 135,000 indexed views found no difference                             | met                    |
-| 5   | 291 ms at the median of five opens (worst 317 ms), `results/seismic-1b.json`                                                                                                          | met                    |
-| 6   | No missed frame in 777; frame work 2.9 ms at p95, 6.4 ms at worst. The interval itself sits on the 60 Hz clock (16.7 to 16.8 ms), so it cannot be under 16.7 ms                       | met on frame work      |
-| 7   | 49 KB in 1 request (uniform); 164 KB in 2 requests (ticks); opening a file is one more request of 64 KiB                                                                              | met                    |
-| 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.08 MB for ticks                                                                                                              | met for 4-byte uniform |
-| 9   | 20.83% for uniform files; 28.1% for ticks; 7.2% for the cluster trace                                                                                                                 | met for uniform        |
-| 10  | 128 to 137 million samples per second on the billion-sample file and 118 to 120 million on a 100-million-sample file, one pinned core; 19 to 20 million for 61 million ticks          | met for uniform        |
-| 11  | 42 of 42 referee files and 21 of 21 conformance cases byte-identical                                                                                                                  | met                    |
+| #   | Result                                                                                                                                                                                                       | Verdict                |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------- |
+| 1   | 0 differing pixels on 6,670 aligned and 4,215 raw viewports of the held-out recordings through the TypeScript reader and 438 through the CLI; 0 on 11,345 viewports of the hard cases                        | met                    |
+| 2   | 0 violations of either direction on 2,530 approximate viewports; 8% of lit pixels differ on ECG and seismic, 14% on ticks, 0.3% on the cluster trace                                                         | met as restated        |
+| 3   | 90× at 10 million visible points and 99× at 20 million in Node; 94× and 86× in Chromium; 58× and 65× on irregular `x` with repeats                                                                           | not met                |
+| 4   | Identical on 1,805 held-out and 1,083 hard-case viewports, including after ring appends; an independent fuzz found no difference on 135,000 views before the speed pass and on 34,000 indexed views after it | met                    |
+| 5   | 291 ms at the median of five opens (worst 317 ms), `results/seismic-1b.json`                                                                                                                                 | met                    |
+| 6   | No missed frame in 777; frame work 2.9 ms at p95, 6.4 ms at worst. The interval itself sits on the 60 Hz clock (16.7 to 16.8 ms), so it cannot be under 16.7 ms                                              | met on frame work      |
+| 7   | 49 KB in 1 request (uniform); 164 KB in 2 requests (ticks); opening a file is one more request of 64 KiB                                                                                                     | met                    |
+| 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.08 MB for ticks                                                                                                                                     | met for 4-byte uniform |
+| 9   | 20.83% for uniform files; 28.1% for ticks; 7.2% for the cluster trace                                                                                                                                        | met for uniform        |
+| 10  | 128 to 137 million samples per second on the billion-sample file and 118 to 120 million on a 100-million-sample file, one pinned core; 19 to 20 million for 61 million ticks                                 | met for uniform        |
+| 11  | 42 of 42 referee files and 21 of 21 conformance cases byte-identical                                                                                                                                         | met                    |
 
 The billion-sample file is 116 days of one seismometer channel at 100 Hz
 (`benchmarks/pyramid/datasets/`), 4.83 GB, built in 7.3 to 7.8 s with a peak of 10 MB
