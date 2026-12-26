@@ -486,6 +486,9 @@ class Viewer {
       pointsInView: this._shown.points,
       totalPoints: chart?.count ?? 0,
       mode: this._shown.mode,
+      // Buckets of the level in each column: 1 on an ordinary step, more on
+      // the whole-series step when that fills the width better.
+      bucketsPerColumn: this._ladder[this._zi]?.m ?? 1,
       exact: this._shown.exact,
       pending: this._awaiting !== null,
       level: chart ? this._ladder[this._zi].level : null,
@@ -1215,18 +1218,23 @@ class Viewer {
     this._awaiting = null;
   }
 
-  /** When idle: hold the two neighbouring zoom steps, so a notch is instant. */
+  /**
+   * When idle: hold the two neighbouring zoom steps, so a notch is instant
+   * (unless prefetching is off), and the whole-series picture for the strip.
+   */
   _prefetch() {
-    if (!this.chart || this._awaiting !== null || !this._prefetchOn) return;
+    if (!this.chart || this._awaiting !== null) return;
     const { _zi: zi, _k0: k0, columns } = this;
     const centre = (k0 + columns / 2) * this._ladder[zi].colX;
-    for (const next of [zi + 1, zi - 1]) {
-      // Step 0 is the whole-series picture, which is held anyway.
+    for (const next of this._prefetchOn ? [zi + 1, zi - 1] : []) {
+      // Step 0 is the whole-series picture, fetched below when it is not held.
       if (next < 1 || next >= this._ladder.length) continue;
       const margin = this._margin(next);
       const left = Math.round(centre / this._ladder[next].colX - columns / 2) - margin;
       this._queue.push({ zi: next, k0: left, width: columns + 2 * margin, purpose: "prefetch" });
     }
+    // The strip under the chart needs the whole-series picture at this width.
+    // It is on hand unless the chart was resized while zoomed in.
     if (!this._overview) {
       const fit = this._fit();
       this._queue.push({ zi: fit.zi, k0: fit.k0, width: columns, purpose: "overview" });
@@ -1631,7 +1639,7 @@ class Viewer {
       for (const waiter of this._firstPaintWaiters.splice(0)) waiter.done();
     }
     clearTimeout(this._prefetchTimer);
-    if (this._prefetchOn) {
+    if (this._prefetchOn || !this._overview) {
       this._prefetchTimer = setTimeout(() => this._prefetch(), PREFETCH_IDLE_MS);
     }
   }

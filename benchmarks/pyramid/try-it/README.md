@@ -76,7 +76,7 @@ The host does not have to support `Range`. If it answers a range request with `2
 | `chartfile`             | The reader module (`ChartFile`, `httpSource`, `blobSource`, `bufferSource`, `buildChartFile`) |
 | `destroy()`             | Cancel requests, remove listeners and empty the container                                     |
 
-`stats` holds `columns`, `pointsInView`, `totalPoints`, `mode` (`aligned`, `raw` or `approximate`), `exact`, `pending` (an exact answer is on its way), `level`, `xMin`, `xMax`, `answerMs`, `lastRequests`, `lastBytes`, `lastFromMemory`, `totalRequests`, `totalBytes`, `wholeFile`, `bytesDownloaded`, `fps` and `firstPaintMs`. `totalBytes` counts the bytes the reader asked for. When the host ignored `Range`, `wholeFile` is true and `bytesDownloaded` is what crossed the network (the size of the file); the HUD then says "whole file downloaded once" in place of the total.
+`stats` holds `columns`, `pointsInView`, `totalPoints`, `mode` (`aligned`, `raw` or `approximate`), `bucketsPerColumn`, `exact`, `pending` (an exact answer is on its way), `level`, `xMin`, `xMax`, `answerMs`, `lastRequests`, `lastBytes`, `lastFromMemory`, `totalRequests`, `totalBytes`, `wholeFile`, `bytesDownloaded`, `fps` and `firstPaintMs`. `totalBytes` counts the bytes the reader asked for. When the host ignored `Range`, `wholeFile` is true and `bytesDownloaded` is what crossed the network (the size of the file); the HUD then says "whole file downloaded once" in place of the total.
 
 ### Events
 

@@ -134,6 +134,9 @@ async function openPage() {
       responseEndMs: navigation?.responseEnd ?? null,
       domContentLoadedMs: navigation?.domContentLoadedEventEnd ?? null,
       mode: viewer.stats.mode,
+      bucketsPerColumn: viewer.stats.bucketsPerColumn,
+      fillOfWidth:
+        (viewer.chart.xMax - viewer.chart.xMin) / (viewer.stats.xMax - viewer.stats.xMin),
       exact: viewer.stats.exact,
       pointsInView: viewer.stats.pointsInView,
       readerRequests: viewer.chart.stats.requests,
@@ -403,6 +406,10 @@ try {
         readerRequests: open.readerRequests,
         readerBytes: open.readerBytes,
         mode: open.mode,
+        // The whole-series step: buckets of one level per column, and the
+        // share of the chart's width the series fills.
+        bucketsPerColumn: open.bucketsPerColumn,
+        fillOfWidth: Number(open.fillOfWidth.toFixed(3)),
         exact: open.exact,
       })),
     },
