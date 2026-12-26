@@ -104,6 +104,9 @@ default behaviour of `TimeSeriesSession`.
 - US patents 11,830,166 and 11,295,414 came up in a search for prior work on
   multi-resolution time-series display. Nobody here has read them, so nothing
   is known about what they claim. Review before promoting the format.
+- The citation wording for the seismic recording in
+  `benchmarks/pyramid/datasets/README.md` was written from memory of the data
+  centre's request and could not be checked against its site.
 - The package name, and whether the file format belongs in this repository or
   beside it.
 
