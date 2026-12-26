@@ -1,6 +1,6 @@
 # Examples Gallery
 
-vizcrush ships with 43 runnable example apps under `examples/`. Gallery cards distinguish examples that import vizcrush from adjacent graphics demos that teach browser rendering techniques. For a guided route through the collection, start with the [examples README](https://github.com/debug-diary-1/vizcrush/tree/main/examples).
+vizcrush ships with 44 runnable example apps under `examples/`. Gallery cards distinguish examples that import vizcrush from adjacent graphics demos that teach browser rendering techniques. For a guided route through the collection, start with the [examples README](https://github.com/debug-diary-1/vizcrush/tree/main/examples).
 
 ## Time-Series
 
@@ -13,6 +13,16 @@ The primary large streaming time-series adoption path: persistent-worker million
 **Folder:** `examples/viewport-session/`
 
 **Guide:** [Streaming viewport adoption](../user-guide/streaming-viewport.md)
+
+### `billion-points`
+
+Canvas viewer for a `.vzc` chart file: a static file of any size read with HTTP range requests, or dropped from disk with no server. On an evenly sampled series every reachable viewport is an aligned or raw one, so the picture equals the one the raw points would give; a series with its own timestamps can also show bounded, approximate views, which the HUD marks; the HUD shows points in view, requests and bytes.
+
+**vizcrush modules:** `ChartFile`, `httpSource`, `blobSource`, `buildChartFile` (`@vizcrush/chartfile`)
+
+**Folder:** `examples/billion-points/`
+
+**Reference:** [Chart file format](chart-file-format.md)
 
 ### `financial-timeseries`
 
