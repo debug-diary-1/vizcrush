@@ -132,8 +132,8 @@ followed code review.
 | 4   | Identical on 1,805 held-out and 1,083 hard-case viewports, including after ring appends; an independent fuzz found no difference on 135,000 views before the speed pass and on 34,000 indexed views after it | met                    |
 | 5   | 291 ms at the median of five opens (worst 317 ms), `results/seismic-1b.json`                                                                                                                                 | met                    |
 | 6   | No missed frame in 777; frame work 2.9 ms at p95, 6.4 ms at worst. The interval itself sits on the 60 Hz clock (16.7 to 16.8 ms), so it cannot be under 16.7 ms                                              | met on frame work      |
-| 7   | 49 KB in 1 request (uniform); 164 KB in 2 requests (ticks); opening a file is one more request of 64 KiB                                                                                                     | met                    |
-| 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.08 MB for ticks                                                                                                                                     | met for 4-byte uniform |
+| 7   | 49 KB in 1 request (uniform); 164 to 180 KB in 2 requests (ticks); opening a file is one more request of 64 KiB                                                                                              | met                    |
+| 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.15 to 2.29 MB for ticks                                                                                                                             | met for 4-byte uniform |
 | 9   | 20.83% for uniform files; 28.1% for ticks; 7.2% for the cluster trace                                                                                                                                        | met for uniform        |
 | 10  | 128 to 137 million samples per second on the billion-sample file and 118 to 120 million on a 100-million-sample file, one pinned core; 19 to 20 million for 61 million ticks                                 | met for uniform        |
 | 11  | 42 of 42 referee files and 24 of 24 conformance cases byte-identical                                                                                                                                         | met                    |
@@ -147,6 +147,11 @@ On the ticks recording, 3.4% of random viewports are sent to raw by the rule in
 section 3.3 of the format; such a viewport holds up to 370,000 points (5.9 MB).
 A ladder that goes finer where points are dense would remove this and is not in
 version 1.
+
+The ticks figures in rows 7 and 8 were retaken after review changed how the
+cold viewports are picked: 12 of each, on a 61-million-tick file kept outside
+the repository. Six of the raw viewports held up to 61 points fewer than
+128,000, because repeated `x` moves a window's edge.
 
 Row 3 (`results/session-node.json`, `session-node-irregular.json`,
 `session-browser.json`; 20 million generated points, 2,000 pixels, each call on

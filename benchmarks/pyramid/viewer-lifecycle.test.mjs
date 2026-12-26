@@ -887,3 +887,343 @@ describe("viewer: values near the largest a double holds", () => {
     for (const [, top] of drawn) expect(Number.isInteger(top)).toBe(true);
   });
 });
+
+describe("viewer: the strip under the chart", () => {
+  /** A pointer event on the strip; its rectangle starts at 0 and is 800 wide, a pixel a column. */
+  const pointer = (overview, type, clientX, more = {}) =>
+    overview.dispatchEvent({
+      type,
+      clientX,
+      pointerId: 1,
+      pointerType: "mouse",
+      button: 0,
+      preventDefault() {},
+      ...more,
+    });
+  const drag = (overview, from, to, more) => {
+    pointer(overview, "pointerdown", from, more);
+    const steps = 8;
+    for (let i = 1; i <= steps; i++) {
+      pointer(overview, "pointermove", from + ((to - from) * i) / steps, more);
+    }
+    pointer(overview, "pointerup", to, more);
+  };
+  const range = (viewer) => ({ xMin: viewer.stats.xMin, xMax: viewer.stats.xMax });
+  const columnWidth = (viewer) => (viewer.stats.xMax - viewer.stats.xMin) / viewer.columns;
+  /** Where an x lies on the strip, in columns, given the whole-series range. */
+  const onStrip = (x, whole) => ((x - whole.xMin) / (whole.xMax - whole.xMin)) * 800;
+
+  async function opened(count = 2_000_000) {
+    const mounted = mount({ source: { bytes: uniformFile(count) } });
+    expect(await settle(mounted.viewer.ready)).toMatchObject({ state: "resolved" });
+    return { ...mounted, whole: range(mounted.viewer), count };
+  }
+
+  it("narrows the range when the right edge is dragged in from the opening view, and widens it back", async () => {
+    const { viewer, container, overview, whole, count } = await opened();
+    // Taking hold of the edge changes nothing by itself.
+    pointer(overview, "pointerdown", 797);
+    expect(range(viewer)).toEqual(whole);
+    for (const x of [700, 600, 500, 400]) pointer(overview, "pointermove", x);
+    pointer(overview, "pointerup", 400);
+    await rest(viewer);
+    const narrowed = range(viewer);
+    const share = (narrowed.xMax - narrowed.xMin) / (whole.xMax - whole.xMin);
+    // About half: which step exactly is checked against its neighbours below.
+    expect(share).toBeGreaterThan(0.35);
+    expect(share).toBeLessThan(0.65);
+    expect(viewer.stats).toMatchObject({ exact: true, mode: "aligned", pending: false });
+    expect(viewer.stats.pointsInView).toBeLessThan(count);
+    // The edge that was not touched is where it was, to a column.
+    expect(Math.abs(narrowed.xMin - whole.xMin)).toBeLessThanOrEqual(columnWidth(viewer));
+    // The edge that was dragged is as near the pointer as the steps allow:
+    // the next step either way would be further from it.
+    const edge = onStrip(narrowed.xMax, whole);
+    const fitColX = viewer._ladder[0].colX;
+    const widthOf = (zi) => (800 * viewer._ladder[zi].colX) / fitColX;
+    const zi = viewer._zi;
+    expect(zi).toBeGreaterThan(0);
+    for (const other of [zi - 1, zi + 1]) {
+      expect(Math.abs(edge - 400)).toBeLessThanOrEqual(Math.abs(widthOf(other) - 400) + 2);
+    }
+
+    // Back out, past the end of the strip: the whole series again.
+    drag(overview, edge - 2, 900);
+    await rest(viewer);
+    expect(range(viewer)).toEqual(whole);
+    expect(viewer.stats).toMatchObject({ exact: true, pointsInView: count });
+    // That view was held in memory and drawn in the frame of the last move:
+    // the panel under the chart says so too, without waiting for another.
+    await frame();
+    expect(hudText(container)).toContain("in view 2,000,000 of 2,000,000 points");
+  });
+
+  it("does the same from the left edge, holding the right one", async () => {
+    const { viewer, overview, whole, count } = await opened();
+    drag(overview, 4, 330);
+    await rest(viewer);
+    const narrowed = range(viewer);
+    expect(Math.abs(narrowed.xMax - whole.xMax)).toBeLessThanOrEqual(columnWidth(viewer));
+    const share = (narrowed.xMax - narrowed.xMin) / (whole.xMax - whole.xMin);
+    expect(share).toBeGreaterThan(0.5);
+    expect(share).toBeLessThan(0.68);
+    expect(viewer.stats).toMatchObject({ exact: true, pending: false });
+    drag(overview, onStrip(narrowed.xMin, whole) + 3, -50);
+    await rest(viewer);
+    expect(range(viewer)).toEqual(whole);
+    expect(viewer.stats.pointsInView).toBe(count);
+  });
+
+  it("follows the pointer step by step in both directions, without flipping where it rests", async () => {
+    const { viewer, overview, whole } = await opened();
+    const fitColX = viewer._ladder[0].colX;
+    const widthOf = (zi) => (800 * viewer._ladder[zi].colX) / fitColX;
+    pointer(overview, "pointerdown", 800);
+    const inward = [];
+    for (let x = 800; x >= 150; x--) {
+      pointer(overview, "pointermove", x);
+      inward.push(viewer._zi);
+      // The whole series is left as soon as this is a drag: seven columns,
+      // and two that a step is held for.
+      if (x >= 794) expect(viewer._zi).toBe(0);
+      if (x <= 790) {
+        expect(viewer._zi).toBeGreaterThan(0);
+        // From there no other step is nearer the pointer by more than the
+        // two columns.
+        const off = Math.abs(widthOf(viewer._zi) - x);
+        for (let other = 1; other < viewer._ladder.length; other++) {
+          expect(off).toBeLessThanOrEqual(Math.abs(widthOf(other) - x) + 2);
+        }
+      }
+      // And the left edge has not moved.
+      expect(Math.abs(viewer.stats.xMin - whole.xMin)).toBeLessThanOrEqual(columnWidth(viewer));
+    }
+    expect(inward).toEqual([...inward].sort((a, b) => a - b));
+    expect(new Set(inward).size).toBeGreaterThan(4);
+
+    // Rest where the step last changed and tremble by a column: no change.
+    const changedAt = 800 - inward.lastIndexOf(inward.at(-1) - 1) - 1;
+    for (let x = 150; x <= changedAt + 1; x++) pointer(overview, "pointermove", x);
+    let changes = 0;
+    let step = viewer._zi;
+    for (const wobble of [0, 1, 0, -1, 0, 1, -1, 1, 0, -1, 1]) {
+      pointer(overview, "pointermove", changedAt + wobble);
+      if (viewer._zi !== step) changes++;
+      step = viewer._zi;
+    }
+    expect(changes).toBeLessThanOrEqual(1);
+
+    const outward = [];
+    for (let x = changedAt; x <= 800; x++) {
+      pointer(overview, "pointermove", x);
+      outward.push(viewer._zi);
+    }
+    pointer(overview, "pointerup", 800);
+    expect(outward).toEqual([...outward].sort((a, b) => b - a));
+    expect(viewer._zi).toBe(0);
+    await rest(viewer);
+    expect(range(viewer)).toEqual(whole);
+  });
+
+  it("gives a finger a wider hold on an edge than a mouse", async () => {
+    const { viewer, overview, whole } = await opened();
+    viewer.zoom(1, 400);
+    await rest(viewer);
+    const zi = viewer._zi;
+    const width = viewer.stats.xMax - viewer.stats.xMin;
+    // Twelve columns in from the right edge: inside the window for a mouse,
+    // which moves it.
+    const edge = () => onStrip(viewer.stats.xMax, whole);
+    const from = edge() - 12;
+    drag(overview, from, from - 60);
+    await rest(viewer);
+    expect(viewer._zi).toBe(zi);
+    expect(viewer.stats.xMax - viewer.stats.xMin).toBe(width);
+    expect(Math.abs(edge() - (from + 12 - 60))).toBeLessThan(1.5);
+    // On the edge for a finger, which resizes it.
+    const left = viewer.stats.xMin;
+    drag(overview, edge() - 12, edge() - 212, { pointerType: "touch" });
+    await rest(viewer);
+    expect(viewer._zi).toBeGreaterThan(zi);
+    expect(viewer.stats.xMax - viewer.stats.xMin).toBeLessThan(0.8 * width);
+    expect(Math.abs(viewer.stats.xMin - left)).toBeLessThanOrEqual(columnWidth(viewer));
+    expect(viewer.stats.exact).toBe(true);
+    // A second finger on the strip meanwhile takes no part.
+    pointer(overview, "pointerdown", 100, { pointerType: "touch" });
+    const before = range(viewer);
+    pointer(overview, "pointermove", 700, { pointerType: "touch", pointerId: 2 });
+    expect(range(viewer)).toEqual(before);
+    pointer(overview, "pointerup", 100, { pointerType: "touch" });
+  });
+
+  it("resizes from any drag inside the window that shows the whole series", async () => {
+    const { viewer, overview, whole, count } = await opened();
+    const share = () => (viewer.stats.xMax - viewer.stats.xMin) / (whole.xMax - whole.xMin);
+    // Pressed in the middle and dragged left: the right edge comes in by as
+    // much, to the nearest step, and the left edge stays.
+    drag(overview, 400, 150);
+    await rest(viewer);
+    expect(share()).toBeGreaterThan(0.55);
+    expect(share()).toBeLessThan(0.8);
+    expect(Math.abs(viewer.stats.xMin - whole.xMin)).toBeLessThanOrEqual(columnWidth(viewer));
+    expect(viewer.stats).toMatchObject({ exact: true, mode: "aligned", pending: false });
+    expect(viewer.stats.pointsInView).toBeLessThan(count);
+    viewer.reset();
+    await rest(viewer);
+    expect(range(viewer)).toEqual(whole);
+
+    // Dragged right instead: the left edge comes in and the right one stays.
+    drag(overview, 400, 650);
+    await rest(viewer);
+    expect(share()).toBeGreaterThan(0.55);
+    expect(share()).toBeLessThan(0.8);
+    expect(Math.abs(viewer.stats.xMax - whole.xMax)).toBeLessThanOrEqual(columnWidth(viewer));
+    expect(viewer.stats.exact).toBe(true);
+    viewer.reset();
+    await rest(viewer);
+
+    // Near one end and dragged towards the middle: from the nearer edge.
+    drag(overview, 720, 480);
+    await rest(viewer);
+    // The right edge is 240 columns in: between the steps at 0.6 and 0.8.
+    expect(share()).toBeGreaterThan(0.55);
+    expect(share()).toBeLessThan(0.85);
+    expect(Math.abs(viewer.stats.xMin - whole.xMin)).toBeLessThanOrEqual(columnWidth(viewer));
+    expect(viewer.stats.exact).toBe(true);
+    viewer.reset();
+    await rest(viewer);
+
+    // One drag, there and back and on to the other side: the whole series
+    // again where it was pressed, then narrowing from the other edge.
+    pointer(overview, "pointerdown", 400);
+    for (let x = 400; x >= 100; x -= 10) pointer(overview, "pointermove", x);
+    expect(share()).toBeLessThan(0.7);
+    expect(Math.abs(viewer.stats.xMin - whole.xMin)).toBeLessThanOrEqual(columnWidth(viewer));
+    for (let x = 100; x <= 400; x += 10) pointer(overview, "pointermove", x);
+    expect(range(viewer)).toEqual(whole);
+    for (let x = 400; x <= 700; x += 10) pointer(overview, "pointermove", x);
+    expect(share()).toBeLessThan(0.7);
+    expect(Math.abs(viewer.stats.xMax - whole.xMax)).toBeLessThanOrEqual(columnWidth(viewer));
+    pointer(overview, "pointerup", 700);
+    await rest(viewer);
+    expect(viewer.stats.exact).toBe(true);
+  });
+
+  it("shows a short drag from the whole series, and not a press that trembles", async () => {
+    const { viewer, overview, whole } = await opened();
+    // Five columns are within what a press may tremble by.
+    pointer(overview, "pointerdown", 300);
+    for (const x of [301, 303, 305, 302]) pointer(overview, "pointermove", x);
+    expect(viewer._zi).toBe(0);
+    // Thirty are a drag, though the nearest step to a window thirty columns
+    // narrower is still the whole series: the next step is taken, from the
+    // left edge, which the pointer is moving away from.
+    for (let x = 306; x <= 330; x++) pointer(overview, "pointermove", x);
+    expect(viewer._zi).toBe(1);
+    expect(Math.abs(viewer.stats.xMax - whole.xMax)).toBeLessThanOrEqual(columnWidth(viewer));
+    // Trembling where it was left changes nothing more.
+    let changes = 0;
+    let step = viewer._zi;
+    for (const x of [311, 310, 309, 308, 309, 310, 309, 308, 310, 309]) {
+      pointer(overview, "pointermove", x);
+      if (viewer._zi !== step) changes++;
+      step = viewer._zi;
+    }
+    expect(changes).toBe(0);
+    // Back where it was pressed, it is the whole series again.
+    for (let x = 308; x >= 300; x--) pointer(overview, "pointermove", x);
+    expect(viewer._zi).toBe(0);
+    for (let x = 300; x <= 340; x++) pointer(overview, "pointermove", x);
+    pointer(overview, "pointerup", 340);
+    await rest(viewer);
+    expect(viewer._zi).toBe(1);
+    expect(viewer.stats).toMatchObject({ exact: true, mode: "aligned", pending: false });
+    expect(viewer.stats.xMax - viewer.stats.xMin).toBeLessThan(whole.xMax - whole.xMin);
+
+    // The same from an edge: a short pull inward takes the next step.
+    viewer.reset();
+    await rest(viewer);
+    drag(overview, 797, 770);
+    await rest(viewer);
+    expect(viewer._zi).toBe(1);
+    expect(Math.abs(viewer.stats.xMin - whole.xMin)).toBeLessThanOrEqual(columnWidth(viewer));
+    expect(viewer.stats.exact).toBe(true);
+  });
+
+  it("leaves the whole series alone on a click without a drag", async () => {
+    const { viewer, overview, whole, count } = await opened();
+    const moves = viewer._viewSeq;
+    for (const more of [{}, { pointerType: "touch" }]) {
+      for (const x of [400, 100, 795, 3]) {
+        pointer(overview, "pointerdown", x, more);
+        pointer(overview, "pointerup", x, more);
+        // A press that trembles by a pixel is still a click.
+        pointer(overview, "pointerdown", x, more);
+        pointer(overview, "pointermove", x, more);
+        pointer(overview, "pointermove", Math.min(800, x + 1), more);
+        pointer(overview, "pointerup", x, more);
+      }
+    }
+    expect(range(viewer)).toEqual(whole);
+    // Not even a view that was left and come back to.
+    expect(viewer._viewSeq).toBe(moves);
+    await rest(viewer);
+    expect(viewer.stats).toMatchObject({ exact: true, pointsInView: count });
+  });
+
+  it("still moves the window from inside it and centres it on a press outside", async () => {
+    const { viewer, overview, whole } = await opened();
+    viewer.zoom(4);
+    await rest(viewer);
+    const zi = viewer._zi;
+    const before = range(viewer);
+    const middle = onStrip((before.xMin + before.xMax) / 2, whole);
+    drag(overview, middle, middle + 60);
+    await rest(viewer);
+    expect(viewer._zi).toBe(zi);
+    const moved = onStrip(viewer.stats.xMin, whole) - onStrip(before.xMin, whole);
+    expect(Math.abs(moved - 60)).toBeLessThan(1.5);
+    pointer(overview, "pointerdown", 120);
+    pointer(overview, "pointerup", 120);
+    await rest(viewer);
+    expect(viewer._zi).toBe(zi);
+    const centre = onStrip((viewer.stats.xMin + viewer.stats.xMax) / 2, whole);
+    expect(Math.abs(centre - 120)).toBeLessThan(1.5);
+    expect(viewer.stats.exact).toBe(true);
+  });
+
+  it("shows by its cursor what a press would take hold of", async () => {
+    const { viewer, overview, whole } = await opened();
+    const hover = (x) => {
+      pointer(overview, "pointermove", x);
+      return overview.style.cursor;
+    };
+    // The whole series has nowhere to move to: every drag on the strip
+    // changes the scale, and the cursor says so all the way across.
+    for (const x of [2, 100, 400, 700, 798]) expect(hover(x)).toBe("ew-resize");
+    pointer(overview, "pointerdown", 400);
+    expect(overview.style.cursor).toBe("ew-resize");
+    pointer(overview, "pointerup", 400);
+    expect(overview.style.cursor).toBe("ew-resize");
+    viewer.zoom(4);
+    await rest(viewer);
+    const left = onStrip(viewer.stats.xMin, whole);
+    const right = onStrip(viewer.stats.xMax, whole);
+    expect(hover(left)).toBe("ew-resize");
+    expect(hover(right + 4)).toBe("ew-resize");
+    expect(hover((left + right) / 2)).toBe("grab");
+    expect(hover(left - 60)).toBe("pointer");
+    // An edge keeps its cursor while it is dragged, wherever the pointer goes.
+    const before = range(viewer);
+    pointer(overview, "pointerdown", right - 1);
+    pointer(overview, "pointermove", right + 40);
+    expect(overview.style.cursor).toBe("ew-resize");
+    pointer(overview, "pointermove", right - 1);
+    pointer(overview, "pointerup", right - 1);
+    expect(range(viewer)).toEqual(before);
+    pointer(overview, "pointerdown", (left + right) / 2);
+    expect(overview.style.cursor).toBe("grabbing");
+    pointer(overview, "pointerup", (left + right) / 2);
+    expect(overview.style.cursor).toBe("grab");
+  });
+});

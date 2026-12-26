@@ -24,7 +24,7 @@ To replace a file that is already being served, add `--verify`: the new file is 
 
 ## What is exact
 
-The chart has one pixel column per device pixel. Each wheel notch moves one step along the file's ladder of levels (1.33× or 1.5×) and each pan moves by whole columns, so for an evenly sampled series the viewport on screen is always one the reader answers exactly: an aligned viewport on a stored level, or, below the finest level, the raw points.
+The chart has one pixel column per device pixel. Each wheel notch moves one step along the file's ladder of levels (1.33× or 1.5×), a drag on the strip under the chart (of an edge of its window, or from anywhere on it while it shows the whole series) goes to the step nearest the pointer, and each pan moves by whole columns, so for an evenly sampled series the viewport on screen is always one the reader answers exactly: an aligned viewport on a stored level, or, below the finest level, the raw points.
 
 A file that carries its own `x` values is exact on its stored levels too. Below the finest one a window can hold more points than the reader reads raw (many samples on one timestamp, say); the reader then answers from whole buckets of a level and says so. Such a view is bounded, not exact: no point in the window is lost, and each is drawn in its own column or the one to its left ([format, 3.3](../../docs/reference/chart-file-format.md)). The badge in the HUD is the reader's own verdict on the picture on screen, not a promise: **exact**, **approximate**, or **loading** while the answer is on its way.
 

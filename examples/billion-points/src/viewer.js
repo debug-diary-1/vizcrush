@@ -7,13 +7,16 @@
 // stroking and no anti-aliasing are involved, so the picture is the M4 picture
 // by construction.
 //
-// Every zoom level the wheel can reach is a ladder step of the file, and every
-// pan moves by whole columns, so for an evenly sampled series the viewport on
-// screen is always one the reader answers exactly. A file with its own x
-// values can, below its finest level, get an approximate answer; the badge
-// shows what the reader said. While that answer is on its way the viewer draws
-// what it already holds (the previous answer, resampled, over the whole-series
-// overview) and never waits for the network inside a frame.
+// Every zoom level a gesture can reach is a ladder step of the file (the
+// wheel, a pinch and the keys move one step at a time; a drag on the strip
+// under the chart, of an edge of its window or, while that shows the whole
+// series, from anywhere on it, goes to the step nearest the pointer), and
+// every pan moves by whole columns, so for an evenly sampled series the
+// viewport on screen is always one the reader answers exactly. A file with
+// its own x values can, below its finest level, get an approximate answer;
+// the badge shows what the reader said. While that answer is on its way the
+// viewer draws what it already holds (the previous answer, resampled, over
+// the whole-series overview) and never waits for the network inside a frame.
 //
 //   import { mountViewer } from "./viewer.js";
 //   const viewer = mountViewer(document.getElementById("chart"), {
@@ -45,6 +48,13 @@ const COLUMN_FIELDS = ["first", "last", "min", "max", "count"];
 const PREFETCH_IDLE_MS = 120;
 const PREFETCH_MAX_BYTES = 300_000;
 const WHEEL_NOTCH = 100;
+// The strip under the chart. An edge of its window is taken within this many
+// CSS pixels of it, by a mouse and by a finger.
+const STRIP_REACH = 7;
+const STRIP_REACH_TOUCH = 14;
+// While an edge is dragged the step in use is kept until another fits the
+// pointer better by more than this many CSS pixels.
+const STRIP_SLACK = 2;
 const MAX_TICKS = 200;
 const EMPTY_TOP = 0x7fffffff;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -87,7 +97,7 @@ const STYLE = `
 .vzc-plot{position:relative;flex:1 1 0;min-height:120px;min-width:0}
 .vzc-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab;outline:none}
 .vzc-canvas.vzc-dragging{cursor:grabbing}
-.vzc-overview{display:block;width:100%;height:44px;flex:none;touch-action:none;cursor:ew-resize}
+.vzc-overview{display:block;width:100%;height:44px;flex:none;touch-action:none;cursor:default}
 .vzc-message{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;
   padding:16px;color:var(--vzc-muted,#888);pointer-events:none}
 .vzc-message[hidden]{display:none}
@@ -341,6 +351,60 @@ export function fitStep(steps, span, last, width) {
     if (better) best = { step, m, fill, good, columns: Math.floor(lastBucket / m) + 1 };
   }
   return best;
+}
+
+/**
+ * The ladder step for a window that an edge of is being dragged: the one
+ * whose window is nearest in width to `colX` (x per column) among the steps
+ * from `first` to the last. The step in use, `current`, is kept until
+ * another is nearer by more than `slack`, so a pointer that trembles where
+ * two steps are equally near does not flip between them.
+ *
+ * With `leave`, the first step is given up as soon as the window is to be
+ * narrower than it by more than that, however far off the next step is: a
+ * drag that begins at the whole series shows at once that it is one, where
+ * the nearest step would stay the whole series for up to a fifth of the
+ * strip. It comes back within `leave` of its width.
+ */
+export function resizeStep(ladder, first, colX, current, slack = 0, leave = Infinity) {
+  let from = first;
+  const narrower = ladder[first].colX - colX;
+  if (first + 1 < ladder.length && narrower > leave + (current === first ? slack : 0)) {
+    from = first + 1;
+  }
+  let best = from;
+  for (let zi = from + 1; zi < ladder.length; zi++) {
+    if (Math.abs(ladder[zi].colX - colX) < Math.abs(ladder[best].colX - colX)) best = zi;
+  }
+  if (current >= from && current < ladder.length && current !== best) {
+    const kept = Math.abs(ladder[current].colX - colX);
+    if (kept <= Math.abs(ladder[best].colX - colX) + slack) return current;
+  }
+  return best;
+}
+
+/**
+ * What a press at `column` of the strip under the chart takes hold of, where
+ * the window on show reaches from `left` to `right`: one of its edges
+ * ("left", "right": dragging changes the scale), the window itself ("move")
+ * or nothing ("centre": the window is centred there). An edge is taken
+ * within `reach` columns outside it and as far inside, but no further in
+ * than a quarter of the window, so that the middle always moves it. A window
+ * narrower than two reaches is moved within one reach of its middle and
+ * resized from the reach beyond that on either side.
+ */
+export function stripZone(column, left, right, reach) {
+  const size = right - left;
+  if (size < 2 * reach) {
+    const away = column - (left + right) / 2;
+    if (Math.abs(away) <= reach) return "move";
+    if (Math.abs(away) <= 2 * reach) return away < 0 ? "left" : "right";
+    return "centre";
+  }
+  const inward = Math.min(reach, size / 4);
+  if (column >= left - reach && column <= left + inward) return "left";
+  if (column <= right + reach && column >= right - inward) return "right";
+  return column > left && column < right ? "move" : "centre";
 }
 
 function createColumns(width) {
@@ -925,37 +989,125 @@ class Viewer {
   _bindOverview() {
     const canvas = this._overviewCanvas;
     let drag = null;
-    const moveTo = (event) => {
+    /** Where the pointer is on the strip, and what the window is there. */
+    const place = (event) => {
       const fit = this._fit();
       const box = canvas.getBoundingClientRect();
-      const column = ((event.clientX - box.left) / box.width) * this.columns;
-      const centre = (fit.k0 + column - drag.offset) * this._ladder[fit.zi].colX;
-      const colX = this._ladder[this._zi].colX;
-      this._setView(this._zi, Math.round(centre / colX - this.columns / 2));
-    };
-    canvas.addEventListener("pointerdown", (event) => {
-      if (!this._entered) return;
-      canvas.setPointerCapture(event.pointerId);
-      const fit = this._fit();
-      const box = canvas.getBoundingClientRect();
-      const column = ((event.clientX - box.left) / box.width) * this.columns;
+      const perPixel = this.columns / box.width;
       const fitColX = this._ladder[fit.zi].colX;
       const colX = this._ladder[this._zi].colX;
       const left = (this._k0 * colX) / fitColX - fit.k0;
       const right = ((this._k0 + this.columns) * colX) / fitColX - fit.k0;
+      // The pointer is held while it is dragged, also beyond the strip's ends.
+      const column = Math.min(this.columns, Math.max(0, (event.clientX - box.left) * perPixel));
+      // A finger covers more than a mouse pointer points at.
+      const reach = (event.pointerType === "touch" ? STRIP_REACH_TOUCH : STRIP_REACH) * perPixel;
+      let zone = stripZone(column, left, right, reach);
+      // The window that shows everything has nowhere to move to. A drag
+      // inside it changes the scale as well: it takes "either" edge, the
+      // one the pointer then moves away from.
+      if (zone === "move" && this._zi === this._fitZi) zone = "either";
+      return { fit, fitColX, perPixel, left, right, column, reach, zone };
+    };
+    const cursorOf = (zone) =>
+      zone === "move" ? "grab" : zone === "centre" ? "pointer" : "ew-resize";
+    const moveTo = (at) => {
+      const centre = (at.fit.k0 + at.column - drag.offset) * at.fitColX;
+      const colX = this._ladder[this._zi].colX;
+      this._setView(this._zi, Math.round(centre / colX - this.columns / 2));
+    };
+    /**
+     * An edge of the window (`side`) follows the pointer; the other edge,
+     * at `anchor` (x from the origin), stays. The window goes to the ladder
+     * step whose width is nearest to `size` columns of the strip, through
+     * the same path as a pinch: every view on the way is one the reader
+     * answers. The limits of every view hold here too, and they can move
+     * the edge that stays: the whole series is the one fitted view, and no
+     * view reaches further beyond either end of the data than half its
+     * width.
+     */
+    const resize = (at, side, anchor, size) => {
+      // Not narrower than one column of the strip: it could not show less.
+      const colX = (Math.max(1, size) * at.fitColX) / this.columns;
+      const perColumn = at.fitColX / this.columns;
+      const slack = STRIP_SLACK * at.perPixel * perColumn;
+      // From the whole series, a drag longer than a press can tremble
+      // already takes the next step: the drag is seen to do something.
+      const leave = drag.whole ? at.reach * perColumn : Infinity;
+      const zi = resizeStep(this._ladder, this._fitZi, colX, this._zi, slack, leave);
+      // The edge that stays is a column edge: the left one of column 0, or
+      // the right one of the last column.
+      this._zoomTo(zi, anchor, side === "right" ? -0.5 : this.columns - 0.5);
+    };
+    const resizeTo = (at) => {
+      if (drag.zone === "either") {
+        // From the whole series, by as much as the pointer has gone from
+        // where it was pressed, to the nearest step. Going right brings the
+        // left edge in, going left the right one; back where it began, it
+        // is the whole series.
+        const gone = at.column - drag.start;
+        const side = gone > 0 ? "left" : "right";
+        const stays = side === "left" ? at.fit.k0 + this.columns : at.fit.k0;
+        resize(at, side, stays * at.fitColX, this.columns - Math.abs(gone));
+        return;
+      }
+      const edge = at.column - drag.offset;
+      // Where the edge that stays is on the strip.
+      const fixed = drag.anchor / at.fitColX - at.fit.k0;
+      resize(at, drag.zone, drag.anchor, drag.zone === "right" ? edge - fixed : fixed - edge);
+    };
+    canvas.addEventListener("pointerdown", (event) => {
+      if (!this._entered || drag) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      canvas.setPointerCapture(event.pointerId);
+      const at = place(event);
+      drag = {
+        id: event.pointerId,
+        zone: at.zone,
+        chart: this.chart,
+        whole: this._zi === this._fitZi,
+      };
+      if (at.zone === "left" || at.zone === "right") {
+        const colX = this._ladder[this._zi].colX;
+        // Taken from the view, not from the pixels: the edge that stays, as
+        // x from the origin, and how far from the other edge the pointer
+        // took hold.
+        drag.anchor = (at.zone === "right" ? this._k0 : this._k0 + this.columns) * colX;
+        drag.offset = at.column - (at.zone === "right" ? at.right : at.left);
+        canvas.style.cursor = "ew-resize";
+        return;
+      }
+      if (at.zone === "either") {
+        // Nothing changes until the pointer moves: a click is not a drag.
+        drag.start = at.column;
+        canvas.style.cursor = "ew-resize";
+        return;
+      }
       // Grab the window where it was touched; a press outside centres it there.
-      const inside = column >= left - 4 && column <= right + 4;
-      drag = { offset: inside ? column - (left + right) / 2 : 0 };
-      moveTo(event);
+      drag.offset = at.zone === "move" ? at.column - (at.left + at.right) / 2 : 0;
+      canvas.style.cursor = at.zone === "move" ? "grabbing" : cursorOf(at.zone);
+      moveTo(at);
     });
     canvas.addEventListener("pointermove", (event) => {
-      if (drag) moveTo(event);
+      if (!this._entered) return;
+      if (!drag) {
+        canvas.style.cursor = cursorOf(place(event).zone);
+        return;
+      }
+      // Another finger, or a drag begun on a file that is no longer open.
+      if (event.pointerId !== drag.id || drag.chart !== this.chart) return;
+      if (drag.zone === "move" || drag.zone === "centre") moveTo(place(event));
+      else resizeTo(place(event));
     });
-    const end = () => {
+    const end = (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
       drag = null;
+      if (this._entered) canvas.style.cursor = cursorOf(place(event).zone);
     };
     canvas.addEventListener("pointerup", end);
     canvas.addEventListener("pointercancel", end);
+    // However the hold on the pointer ended, the drag is over.
+    canvas.addEventListener("lostpointercapture", end);
   }
 
   _bindDrop() {
@@ -1600,6 +1752,9 @@ class Viewer {
       this._schedule();
     }
     if (finished - this._hudAt > 100 || !moved) this._updateHud(finished);
+    // The panel was left for a later frame. A view that was drawn from
+    // memory in this one asks for none, so ask here.
+    else this._schedule();
   }
 
   _applyWheel() {
@@ -1891,6 +2046,14 @@ class Viewer {
     context.fillRect(left, rows - line, size, line);
     context.fillRect(left, 0, line, rows);
     context.fillRect(left + size - line, 0, line, rows);
+    // A grip on each edge: dragging one changes the scale.
+    const grip = Math.round(3 * ratio);
+    if (size >= 4 * grip) {
+      const tall = Math.round(rows / 2);
+      const top = Math.round((rows - tall) / 2);
+      context.fillRect(left, top, grip, tall);
+      context.fillRect(left + size - grip, top, grip, tall);
+    }
   }
 
   /**

@@ -18,7 +18,7 @@ const standalone = source.replace(
   importStatement,
   "const ChartFile = null, blobSource = null, bufferSource = null, buildChartFile = null, httpSource = null;",
 );
-const { fitStep, padRange, rasterColumns } = await import(
+const { fitStep, padRange, rasterColumns, resizeStep, stripZone } = await import(
   `data:text/javascript;base64,${Buffer.from(standalone).toString("base64")}`
 );
 
@@ -303,5 +303,91 @@ describe("whole-series step", () => {
     expect(best).toMatchObject({ m: 13, good: true });
     expect(best.columns).toBeLessThanOrEqual(512);
     expect(best.fill).toBeCloseTo(12 / 13, 6);
+  });
+});
+
+describe("the strip under the chart", () => {
+  // Windows of 800, 600, 400, 300, 200 and 150 columns of the strip.
+  const ladder = [800, 600, 400, 300, 200, 150].map((colX) => ({ colX }));
+
+  it("resizes to the step whose window is nearest in width", () => {
+    expect(resizeStep(ladder, 0, 800, 0)).toBe(0);
+    expect(resizeStep(ladder, 0, 690, 0)).toBe(1);
+    expect(resizeStep(ladder, 0, 710, 1)).toBe(0);
+    expect(resizeStep(ladder, 0, 410, 0)).toBe(2);
+    // Never past the ends of the ladder, nor before the first step allowed.
+    expect(resizeStep(ladder, 0, 5000, 3)).toBe(0);
+    expect(resizeStep(ladder, 0, 1, 0)).toBe(5);
+    expect(resizeStep(ladder, 2, 5000, 4)).toBe(2);
+  });
+
+  it("keeps the step in use until another is nearer by more than the slack", () => {
+    // 700 is as near to 800 as to 600.
+    expect(resizeStep(ladder, 0, 699, 0, 2)).toBe(0);
+    expect(resizeStep(ladder, 0, 701, 1, 2)).toBe(1);
+    expect(resizeStep(ladder, 0, 698.9, 0, 2)).toBe(1);
+    expect(resizeStep(ladder, 0, 701.1, 1, 2)).toBe(0);
+    // A pointer that trembles by a column around that place changes nothing.
+    let step = 0;
+    let changes = 0;
+    for (const width of [700, 699, 701, 700, 699, 701, 699.5]) {
+      const next = resizeStep(ladder, 0, width, step, 2);
+      if (next !== step) changes++;
+      step = next;
+    }
+    expect(changes).toBe(0);
+  });
+
+  it("gives up the first step as soon as a drag from it is a drag", () => {
+    // Nearest alone keeps the whole series (800) until the window is to be
+    // under 700; with seven columns of leave and two of slack it goes at 791.
+    expect(resizeStep(ladder, 0, 795, 0, 2, 7)).toBe(0);
+    expect(resizeStep(ladder, 0, 791, 0, 2, 7)).toBe(0);
+    expect(resizeStep(ladder, 0, 790.9, 0, 2, 7)).toBe(1);
+    expect(resizeStep(ladder, 0, 750, 0, 2, 7)).toBe(1);
+    // Beyond that, the nearest of the others as before.
+    expect(resizeStep(ladder, 0, 510, 1, 2, 7)).toBe(1);
+    expect(resizeStep(ladder, 0, 490, 1, 2, 7)).toBe(2);
+    // It comes back within the leave, and not a column earlier or later
+    // when the pointer trembles there.
+    expect(resizeStep(ladder, 0, 792, 1, 2, 7)).toBe(1);
+    expect(resizeStep(ladder, 0, 793, 1, 2, 7)).toBe(0);
+    let step = 0;
+    let changes = 0;
+    for (const width of [792, 791, 790, 791, 792, 791, 790, 792, 791]) {
+      const next = resizeStep(ladder, 0, width, step, 2, 7);
+      if (next !== step) changes++;
+      step = next;
+    }
+    expect(changes).toBeLessThanOrEqual(1);
+    // A ladder of one step has nowhere to go.
+    expect(resizeStep([{ colX: 800 }], 0, 100, 0, 2, 7)).toBe(0);
+  });
+
+  it("takes an edge near it, the window inside it, and nothing outside", () => {
+    // The window that shows everything: 800 columns, edges on the strip's ends.
+    expect(stripZone(0, 0, 800, 7)).toBe("left");
+    expect(stripZone(7, 0, 800, 7)).toBe("left");
+    expect(stripZone(8, 0, 800, 7)).toBe("move");
+    expect(stripZone(400, 0, 800, 7)).toBe("move");
+    expect(stripZone(792, 0, 800, 7)).toBe("move");
+    expect(stripZone(793, 0, 800, 7)).toBe("right");
+    expect(stripZone(800, 0, 800, 7)).toBe("right");
+    // A window in the middle: an edge is also taken from just outside it.
+    expect(stripZone(293, 300, 500, 7)).toBe("left");
+    expect(stripZone(292, 300, 500, 7)).toBe("centre");
+    expect(stripZone(507, 300, 500, 7)).toBe("right");
+    expect(stripZone(508, 300, 500, 7)).toBe("centre");
+    // A narrow one keeps half of itself for moving.
+    expect(stripZone(305, 300, 320, 7)).toBe("left");
+    expect(stripZone(306, 300, 320, 7)).toBe("move");
+    expect(stripZone(314, 300, 320, 7)).toBe("move");
+    expect(stripZone(315, 300, 320, 7)).toBe("right");
+    // One of three columns: moved from its middle, resized from beside it.
+    expect(stripZone(401.5, 400, 403, 7)).toBe("move");
+    expect(stripZone(395, 400, 403, 7)).toBe("move");
+    expect(stripZone(390, 400, 403, 7)).toBe("left");
+    expect(stripZone(412, 400, 403, 7)).toBe("right");
+    expect(stripZone(420, 400, 403, 7)).toBe("centre");
   });
 });
