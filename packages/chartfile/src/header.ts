@@ -39,6 +39,8 @@ export type ChartFileHeader = UniformHeader | ExplicitHeader;
 
 export const MAGIC = [0x89, 0x56, 0x5a, 0x43, 0x0d, 0x0a, 0x1a, 0x0a];
 export const PREFIX_BYTES = 16;
+/** Longest header a reader accepts. */
+export const MAX_HEADER_BYTES = 64 * 1024 * 1024;
 
 export type YArray = Int16Array | Int32Array | Float32Array | Float64Array;
 export type YArrayConstructor =
@@ -84,8 +86,24 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-/** Check that a section is 8-aligned and lies inside the file. */
-function section(name: string, s: unknown, expectedBytes: number, fileSize: number): void {
+/** A section of the file as the header describes it. */
+interface Section {
+  name: string;
+  offset: number;
+  end: number;
+}
+
+/**
+ * Check that a section is 8-aligned, has the length its contents need, and
+ * lies between the end of the header and the end of the file.
+ */
+function section(
+  name: string,
+  s: unknown,
+  expectedBytes: number,
+  headerEnd: number,
+  fileSize: number,
+): Section {
   const { offset, byteLength } = (s ?? {}) as { offset?: unknown; byteLength?: unknown };
   if (!isCount(offset) || !isCount(byteLength))
     fail(`${name}: offset and byteLength must be integers`);
@@ -93,18 +111,26 @@ function section(name: string, s: unknown, expectedBytes: number, fileSize: numb
   if (byteLength !== expectedBytes) {
     fail(`${name}: byteLength is ${byteLength}, expected ${expectedBytes}`);
   }
+  if (offset < headerEnd) {
+    fail(`${name}: starts at byte ${offset}, inside the header (which ends at ${headerEnd})`);
+  }
   if (offset + byteLength > fileSize) {
     fail(
       `${name}: needs bytes up to ${offset + byteLength} but the file has ${fileSize} (truncated?)`,
     );
   }
+  return { name, offset, end: offset + byteLength };
 }
 
 /**
  * Parse and validate the JSON header. Every offset is checked against
  * `fileSize`, so a truncated file is rejected here and not on a later read.
  */
-export function parseHeader(json: string, fileSize: number): ChartFileHeader {
+export function parseHeader(json: string, headerEnd: number, fileSize: number): ChartFileHeader {
+  const sections: Section[] = [];
+  const add = (name: string, s: unknown, expectedBytes: number): void => {
+    sections.push(section(name, s, expectedBytes, headerEnd, fileSize));
+  };
   let h: ChartFileHeader;
   try {
     h = JSON.parse(json) as ChartFileHeader;
@@ -122,7 +148,7 @@ export function parseHeader(json: string, fileSize: number): ChartFileHeader {
   const dtype = h.y?.dtype;
   if (!Object.hasOwn(DTYPES, dtype)) fail(`unknown y dtype ${String(dtype)}`);
   const size = DTYPES[dtype].BYTES_PER_ELEMENT;
-  section("y", h.y, n * size, fileSize);
+  add("y", h.y, n * size);
   if (!isFiniteNumber(h.y.min) || !isFiniteNumber(h.y.max)) fail("y.min and y.max must be finite");
   if (h.recordBytes !== recordBytesFor(h.mode, size)) {
     fail(`recordBytes is ${String(h.recordBytes)}, expected ${recordBytesFor(h.mode, size)}`);
@@ -134,7 +160,7 @@ export function parseHeader(json: string, fileSize: number): ChartFileHeader {
     }
   } else {
     if (h.x?.dtype !== "f64") fail('explicit x dtype must be "f64"');
-    section("x", h.x, n * 8, fileSize);
+    add("x", h.x, n * 8);
     if (!isFiniteNumber(h.x.min) || !isFiniteNumber(h.x.max) || !isFiniteNumber(h.origin)) {
       fail("x.min, x.max and origin must be finite");
     }
@@ -149,7 +175,7 @@ export function parseHeader(json: string, fileSize: number): ChartFileHeader {
     if (!(level.bucket < previous)) fail(`${name}: buckets must strictly decrease`);
     previous = level.bucket;
     if (!isCount(level.records)) fail(`${name}: records must be a non-negative integer`);
-    section(name, level, level.records * h.recordBytes, fileSize);
+    add(name, level, level.records * h.recordBytes);
     if (h.mode === "uniform") {
       if (!Number.isInteger(level.bucket)) fail(`${name}: bucket must be an integer`);
       if (level.records !== Math.ceil(n / level.bucket)) {
@@ -159,9 +185,17 @@ export function parseHeader(json: string, fileSize: number): ChartFileHeader {
       const stride = level.dir?.stride;
       if (!isCount(stride) || stride < 1) fail(`${name}: dir.stride must be a positive integer`);
       if (level.records < 1) fail(`${name}: an explicit level needs at least one record`);
-      section(`${name}.dir`, level.dir, Math.ceil(level.records / stride) * 8, fileSize);
+      add(`${name}.dir`, level.dir, Math.ceil(level.records / stride) * 8);
     }
   });
+
+  // No two sections may share a byte. Empty ones hold nothing to share.
+  const filled = sections.filter((s) => s.end > s.offset).sort((a, b) => a.offset - b.offset);
+  for (let i = 1; i < filled.length; i++) {
+    if (filled[i].offset < filled[i - 1].end) {
+      fail(`${filled[i].name} overlaps ${filled[i - 1].name} at byte ${filled[i].offset}`);
+    }
+  }
   return h;
 }
 

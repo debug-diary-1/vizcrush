@@ -299,8 +299,9 @@ fn verify_explicit_levels<S: Source>(
                     ));
                 }
                 if state.index.is_multiple_of(state.stride) {
-                    let slot = (state.index / state.stride) as usize;
-                    if state.dir.get(slot).map(|v| same(*v, open.x_first)) != Some(true) {
+                    let slot = state.index.checked_div(state.stride).unwrap_or(0);
+                    let entry = usize::try_from(slot).ok().and_then(|at| state.dir.get(at));
+                    if entry.map(|v| same(*v, open.x_first)) != Some(true) {
                         report.problem(format!(
                             "level bucket={} directory entry {slot} is wrong",
                             state.d

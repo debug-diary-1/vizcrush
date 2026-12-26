@@ -21,7 +21,7 @@ export interface BuildInput {
   xStart?: number;
   /** Uniform mode: distance between samples, positive. Default 1. */
   xStep?: number;
-  /** Ladder base `B`, an even integer. Default 64. */
+  /** Ladder base `B`, an even integer from 2 to 2^20. Default 64. */
   base?: number;
   /** Free-form string metadata, written in the order given. */
   meta?: Record<string, string>;
@@ -204,6 +204,24 @@ function explicitLevels(x: Float64Array, y: YArray, base: number, dtype: Dtype):
   return levels.sort((a, b) => b.bucket - a.bucket);
 }
 
+/** Largest ladder base `B` the format allows (spec 2.3). */
+const MAX_BASE = 2 ** 20;
+
+/** Whether a string is well-formed Unicode: every surrogate is half of a pair. */
+function wellFormed(text: string): boolean {
+  const native = (text as { isWellFormed?: () => boolean }).isWellFormed;
+  if (native) return native.call(text);
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xdc00 && unit <= 0xdfff) return false;
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(++i);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Build a `.vzc` file in memory. The file is uniform (`x = xStart + i * xStep`)
  * unless `x` is given. The bytes are the same as the Rust builder's for the
@@ -217,11 +235,17 @@ export function buildChartFile(input: BuildInput): Uint8Array {
   const dtype = (Object.keys(DTYPES) as Dtype[]).find((name) => y instanceof DTYPES[name]);
   if (!dtype)
     throw new TypeError("vzc: y must be an Int16Array, Int32Array, Float32Array or Float64Array");
-  if (!Number.isInteger(base) || base < 2 || base % 2 !== 0) {
-    throw new RangeError(`vzc: base must be an even integer >= 2, got ${base}`);
+  if (!Number.isInteger(base) || base < 2 || base > MAX_BASE || base % 2 !== 0) {
+    throw new RangeError(`vzc: base must be an even integer from 2 to ${MAX_BASE}, got ${base}`);
   }
   for (const [key, value] of Object.entries(meta ?? {})) {
     if (typeof value !== "string") throw new TypeError("vzc: meta values must be strings");
+    // An unpaired surrogate has no UTF-8 form: the header could not say it.
+    if (!wellFormed(key) || !wellFormed(value)) {
+      throw new RangeError(
+        `vzc: meta ${wellFormed(key) ? `value of "${key}"` : "key"} has an unpaired surrogate, which the format does not allow`,
+      );
+    }
     // A JavaScript object moves such keys to the front, so the order given
     // cannot be kept; the format rejects them in every writer.
     if (/^(0|[1-9]\d*)$/.test(key) && Number(key) <= 4294967294) {

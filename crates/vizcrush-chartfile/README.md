@@ -48,8 +48,8 @@ vzc fixture --kind uniform-i32 --count 1000000 --seed 7 --out-prefix /tmp/fx
 ```
 
 - `build` options: `--dtype i16|i32|f32|f64` (CSV default `f64`), `--base 64`
-  (ladder base, even in uniform mode), `--meta key=value` (repeatable, written
-  in the order given; duplicate keys and array-index keys such as `"0"` are
+  (ladder base: an even integer from 2 to 2^20, in both modes),
+  `--meta key=value` (repeatable, written in the order given; duplicate keys and array-index keys such as `"0"` are
   refused), `--temp-dir` (where large levels spill; defaults to the output's
   directory). It prints rows per second and the sizes to stderr. `y` must be
   finite; `x` must be finite and must not decrease.

@@ -13,7 +13,9 @@ pub fn reference_level_uniform(ys: &[f64], bucket: u64) -> Vec<[f64; 4]> {
     }
     let mut i = 0usize;
     while i < ys.len() {
-        let end = ys.len().min(i.saturating_add(bucket as usize));
+        let end = ys
+            .len()
+            .min(i.saturating_add(usize::try_from(bucket).unwrap_or(usize::MAX)));
         let mut rec = [ys[i], ys[end - 1], ys[i], ys[i]];
         for &v in &ys[i..end] {
             if v < rec[2] {

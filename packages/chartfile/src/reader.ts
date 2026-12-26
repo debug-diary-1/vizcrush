@@ -2,6 +2,7 @@ import { BlockCache, type Cost } from "./cache.js";
 import {
   DTYPES,
   MAGIC,
+  MAX_HEADER_BYTES,
   PREFIX_BYTES,
   parseHeader,
   typedView,
@@ -62,7 +63,15 @@ export interface ChartFileOptions {
 
 export interface ViewOptions {
   signal?: AbortSignal;
-  /** Largest number of points read raw for a viewport that is not aligned. Default `64 * width`. */
+  /**
+   * The threshold for reading raw: a viewport that holds at most this many
+   * points is read from the raw columns and reduced exactly. Default
+   * `64 * width`. It is not a cap: a viewport with more points is normally
+   * answered from a level, but when a bucket of that level would reach more
+   * than one column past the one it starts in, the viewport is read raw all
+   * the same (spec 3.3). Such a read is fetched and reduced in chunks, so
+   * memory stays bounded; the bytes fetched are whatever the points take.
+   */
   rawLimit?: number;
 }
 
@@ -90,6 +99,8 @@ const READ: Record<Dtype, (data: DataView, offset: number) => number> = {
 
 /** Raw `x` values fetched in one piece at the end of a binary search. */
 const SEARCH_CHUNK = 4096;
+/** Raw points fetched and reduced at a time, unless `rawLimit` allows more in one read. */
+const RAW_CHUNK_POINTS = 65536;
 /** Bytes `open` asks for: the header and the coarse levels, in one request. */
 const OPEN_BYTES = 65536;
 /** Explicit mode: every level's directory is fetched together when they all fit in this. */
@@ -256,7 +267,11 @@ export class ChartFile {
     const prefix = new DataView(head.buffer, head.byteOffset, PREFIX_BYTES);
     const version = prefix.getUint32(8, true);
     if (version !== 1) throw new Error(`vzc: unsupported format version ${version}`);
-    const end = PREFIX_BYTES + prefix.getUint32(12, true);
+    const headerBytes = prefix.getUint32(12, true);
+    if (headerBytes > MAX_HEADER_BYTES) {
+      throw new Error(`vzc: header of ${headerBytes} bytes is over the 64 MiB limit`);
+    }
+    const end = PREFIX_BYTES + headerBytes;
     if (end > size) {
       throw new Error(`vzc: header ends at byte ${end} but the file has ${size} (truncated?)`);
     }
@@ -269,7 +284,7 @@ export class ChartFile {
     } catch {
       throw new Error("vzc: header is not valid UTF-8");
     }
-    return new ChartFile(parseHeader(json, size), cache);
+    return new ChartFile(parseHeader(json, end, size), cache);
   }
 
   /**
@@ -344,6 +359,12 @@ export class ChartFile {
     const { xMin, xMax } = viewport;
     checkInterval(xMin, xMax);
     const rawLimit = options.rawLimit ?? 64 * width;
+    if (typeof rawLimit !== "number" || Number.isNaN(rawLimit)) {
+      throw new RangeError(`vzc: rawLimit must be a number, got ${String(rawLimit)}`);
+    }
+    // A viewport within rawLimit is one read; one forced raw beyond it (spec
+    // 3.3) is read in pieces of this many points.
+    const chunk = Math.max(Math.floor(rawLimit), RAW_CHUNK_POINTS);
     const columnWidth = (xMax - xMin) / this.unit / width;
     const left = (xMin - this.x0) / this.unit;
     if (!Number.isFinite(columnWidth) || !Number.isFinite(left)) {
@@ -382,6 +403,7 @@ export class ChartFile {
           columns,
           h,
           edges.map((b) => clamp(b, n)),
+          chunk,
           io,
         );
         return finish(columns, "raw", null, io.cost);
@@ -459,7 +481,7 @@ export class ChartFile {
       }
     }
     if (!run) {
-      await this.explicitRaw(columns, h, edges, i0, i1, io);
+      await this.explicitRaw(columns, h, edges, i0, i1, chunk, io);
       return finish(columns, "raw", null, io.cost);
     }
     // A bucket goes to the column where it starts, or to column 0 when it
@@ -547,39 +569,55 @@ export class ChartFile {
     }
   }
 
-  /** Uniform mode: column `j` is the raw samples `[edges[j], edges[j+1])`. */
+  /**
+   * Uniform mode: column `j` is the raw samples `[edges[j], edges[j+1])`,
+   * fetched and reduced `chunk` samples at a time.
+   */
   private async uniformRaw(
     columns: Columns,
     h: UniformHeader,
     edges: Float64Array,
+    chunk: number,
     io: Io,
   ): Promise<void> {
     const size = this.ctor.BYTES_PER_ELEMENT;
     const { start, step } = h.x;
     const width = columns.count.length;
-    const i0 = edges[0];
-    const y = typedView(
-      await this.bytes(h.y.offset + i0 * size, (edges[width] - i0) * size, io),
-      this.ctor,
-    );
-    for (let j = 0; j < width; j++) {
-      const a = edges[j];
-      const b = edges[j + 1];
-      if (b <= a) continue;
-      let min = y[a - i0];
-      let max = min;
-      for (let i = a - i0 + 1; i < b - i0; i++) {
-        const v = y[i];
-        if (v < min) min = v;
-        else if (v > max) max = v;
+    const { first, last, min, max, xFirst, xLast, count } = columns;
+    let j = 0;
+    for (let at = edges[0]; at < edges[width]; at += chunk) {
+      const end = Math.min(at + chunk, edges[width]);
+      const y = typedView(
+        await this.bytes(h.y.offset + at * size, (end - at) * size, io),
+        this.ctor,
+      );
+      while (edges[j + 1] <= at) j++;
+      // Columns j, j+1, … that have samples in [at, end); the last of them
+      // may continue in the next chunk.
+      for (let c = j; c < width && edges[c] < end; c++) {
+        const a = Math.max(edges[c], at);
+        const b = Math.min(edges[c + 1], end);
+        if (b <= a) continue;
+        let lo = y[a - at];
+        let hi = lo;
+        if (count[c] === 0) {
+          first[c] = lo;
+          xFirst[c] = start + a * step;
+        } else {
+          lo = min[c];
+          hi = max[c];
+        }
+        for (let i = a - at; i < b - at; i++) {
+          const v = y[i];
+          if (v < lo) lo = v;
+          else if (v > hi) hi = v;
+        }
+        min[c] = lo;
+        max[c] = hi;
+        last[c] = y[b - 1 - at];
+        xLast[c] = start + (b - 1) * step;
+        count[c] += b - a;
       }
-      columns.first[j] = y[a - i0];
-      columns.last[j] = y[b - 1 - i0];
-      columns.min[j] = min;
-      columns.max[j] = max;
-      columns.xFirst[j] = start + a * step;
-      columns.xLast[j] = start + (b - 1) * step;
-      columns.count[j] = b - a;
     }
   }
 
@@ -601,7 +639,18 @@ export class ChartFile {
       all.forEach((d, i) => {
         if (together || i === levelIndex) {
           const at = d.offset - offset;
-          this.dirs[i] = typedView(bytes.subarray(at, at + d.byteLength), Float64Array);
+          const dir = typedView(bytes.subarray(at, at + d.byteLength), Float64Array);
+          // xFirst of every 512th record: finite and increasing, or the
+          // binary search over it means nothing.
+          for (let e = 0; e < dir.length; e++) {
+            if (!Number.isFinite(dir[e]) || (e > 0 && !(dir[e] > dir[e - 1]))) {
+              throw new Error(
+                `vzc: corrupt file: levels[${i}] directory entry ${e} is ${dir[e]}` +
+                  (e > 0 ? ` after ${dir[e - 1]}` : ""),
+              );
+            }
+          }
+          this.dirs[i] = dir;
         }
       });
     }
@@ -655,6 +704,32 @@ export class ChartFile {
     const bytes = await this.bytes(level.offset + from * size, (to - from) * size, io);
     const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const xFirst = (i: number): number => data.getFloat64(i * size, true);
+    // Every answer rests on these fields: x in order, a start index that is
+    // an integer inside the series and grows from record to record, and the
+    // directory entry that led here naming the record it stands for.
+    let endX = -Infinity;
+    let startBefore = -1;
+    for (let i = 0; i < to - from; i++) {
+      const x0 = xFirst(i);
+      const x1 = data.getFloat64(i * size + 8, true);
+      const start = data.getFloat64(i * size + 16, true);
+      const bad =
+        !Number.isFinite(x0) || !Number.isFinite(x1) || !(x0 <= x1) || !(x0 > endX)
+          ? `xFirst ${x0}, xLast ${x1} after ${endX}`
+          : !Number.isInteger(start) ||
+              !(start > startBefore) ||
+              !(start < this.count) ||
+              (from + i === 0 && start !== 0)
+            ? `start index ${start} after ${startBefore} (the series has ${this.count} points)`
+            : (from + i) % stride === 0 && x0 !== dir[(from + i) / stride]
+              ? `xFirst ${x0} where the directory says ${dir[(from + i) / stride]}`
+              : "";
+      if (bad) {
+        throw new Error(`vzc: corrupt file: levels[${levelIndex}] record ${from + i} has ${bad}`);
+      }
+      endX = x1;
+      startBefore = start;
+    }
     return {
       data,
       from,
@@ -729,32 +804,42 @@ export class ChartFile {
     edges: Float64Array,
     i0: number,
     i1: number,
+    chunk: number,
     io: Io,
   ): Promise<void> {
     const size = this.ctor.BYTES_PER_ELEMENT;
-    const [xBytes, yBytes] = await Promise.all([
-      this.bytes(h.x.offset + i0 * 8, (i1 - i0) * 8, io),
-      this.bytes(h.y.offset + i0 * size, (i1 - i0) * size, io),
-    ]);
-    const x = typedView(xBytes, Float64Array);
-    const y = typedView(yBytes, this.ctor);
     const lo = edges[0];
     const hi = edges[edges.length - 1];
     let j = 0;
-    for (let i = 0; i < x.length; i++) {
-      const xi = x[i];
-      const yi = y[i];
-      if (xi < lo) continue;
-      if (xi >= hi) break;
-      while (xi >= edges[j + 1]) j++;
-      if (columns.count[j] === 0) {
-        columns.xFirst[j] = xi;
-        columns.first[j] = columns.min[j] = columns.max[j] = yi;
-      } else if (yi < columns.min[j]) columns.min[j] = yi;
-      else if (yi > columns.max[j]) columns.max[j] = yi;
-      columns.xLast[j] = xi;
-      columns.last[j] = yi;
-      columns.count[j]++;
+    let previous = -Infinity;
+    for (let at = i0; at < i1; at += chunk) {
+      const points = Math.min(chunk, i1 - at);
+      const [xBytes, yBytes] = await Promise.all([
+        this.bytes(h.x.offset + at * 8, points * 8, io),
+        this.bytes(h.y.offset + at * size, points * size, io),
+      ]);
+      const x = typedView(xBytes, Float64Array);
+      const y = typedView(yBytes, this.ctor);
+      for (let i = 0; i < points; i++) {
+        const xi = x[i];
+        const yi = y[i];
+        if (!(xi >= previous) || !Number.isFinite(xi)) {
+          throw new Error(`vzc: corrupt file: x[${at + i}] is ${xi} after ${previous}`);
+        }
+        previous = xi;
+        // Points past the viewport (a few, at the end of the range) are
+        // still checked for order: one x out of place must not pass for an edge.
+        if (xi < lo || xi >= hi) continue;
+        while (xi >= edges[j + 1]) j++;
+        if (columns.count[j] === 0) {
+          columns.xFirst[j] = xi;
+          columns.first[j] = columns.min[j] = columns.max[j] = yi;
+        } else if (yi < columns.min[j]) columns.min[j] = yi;
+        else if (yi > columns.max[j]) columns.max[j] = yi;
+        columns.xLast[j] = xi;
+        columns.last[j] = yi;
+        columns.count[j]++;
+      }
     }
   }
 }

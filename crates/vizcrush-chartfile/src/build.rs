@@ -26,7 +26,7 @@ use crate::header::{
 /// Builder settings.
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
-    /// Ladder base `B` (spec §2.3). Uniform mode needs an even value.
+    /// Ladder base `B` (spec §2.3): an even integer from 2 to 2^20.
     pub base: u64,
     /// Header `meta`, in the order to write it. `None` omits the member.
     pub meta: Option<Vec<(String, String)>>,
@@ -357,6 +357,16 @@ fn is_array_index(key: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// The ladder base is an even integer from 2 to 2^20 in both modes (§2.3).
+fn check_base(base: u64) -> Result<()> {
+    if base < 2 || !base.is_multiple_of(2) || base > MAX_BASE {
+        return invalid(format!(
+            "the ladder base must be an even integer from 2 to {MAX_BASE}"
+        ));
+    }
+    Ok(())
+}
+
 fn check_meta(meta: &Option<Vec<(String, String)>>) -> Result<()> {
     if let Some(entries) = meta {
         for (i, (key, _)) in entries.iter().enumerate() {
@@ -481,11 +491,7 @@ pub fn build_uniform<R: Read + Seek, W: Write>(
     options: &BuildOptions,
     out: &mut W,
 ) -> Result<BuildSummary> {
-    if options.base < 2 || !options.base.is_multiple_of(2) || options.base > MAX_BASE {
-        return invalid(format!(
-            "uniform mode needs an even ladder base between 2 and {MAX_BASE}"
-        ));
-    }
+    check_base(options.base)?;
     if !start.is_finite() || !step.is_finite() || step <= 0.0 {
         return invalid("start and step must be finite and step must be positive");
     }
@@ -971,9 +977,7 @@ pub fn build_explicit<RX: Read + Seek, RY: Read + Seek, W: Write>(
     options: &BuildOptions,
     out: &mut W,
 ) -> Result<BuildSummary> {
-    if options.base == 0 || options.base > MAX_BASE {
-        return invalid(format!("the ladder base must be between 1 and {MAX_BASE}"));
-    }
+    check_base(options.base)?;
     check_meta(&options.meta)?;
     let n = column_count(y, dtype.size(), "y column")?;
     let nx = column_count(x, 8, "x column")?;
@@ -1088,7 +1092,11 @@ fn write_file<RX: Read + Seek, RY: Read + Seek, W: Write>(
 
     out.write_all(&MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
-    out.write_all(&(text.len() as u32).to_le_bytes())?;
+    let header_len = match u32::try_from(text.len()) {
+        Ok(len) => len,
+        Err(_) => return invalid("the header would be 4 GiB or larger"),
+    };
+    out.write_all(&header_len.to_le_bytes())?;
     out.write_all(text.as_bytes())?;
     let mut pos = 16 + text.len() as u64;
     let mut index_bytes = 0u64;

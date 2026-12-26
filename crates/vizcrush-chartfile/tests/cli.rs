@@ -356,6 +356,23 @@ fn usage_errors_exit_with_2_and_failures_with_1() {
             "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o",
         ],
         vec!["build", "--csv", &y, "--y-col", "0", "-o", &out],
+        // The ladder base is an even integer from 2 to 2^20 in both modes.
+        vec![
+            "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "--base", "7",
+            "-o", &out,
+        ],
+        vec![
+            "build", "--y", &y, "--dtype", "f64", "--x", &y, "--base", "7", "-o", &out,
+        ],
+        vec![
+            "build", "--y", &y, "--dtype", "f64", "--x", &y, "--base", "1", "-o", &out,
+        ],
+        vec![
+            "build", "--y", &y, "--dtype", "f64", "--x", &y, "--base", "2097152", "-o", &out,
+        ],
+        vec!["verify", &out, "--base", "7"],
+        // Out of range is an error, not a wrapped value.
+        vec!["verify", &out, "--seed", "4294967297"],
         vec!["info"],
         vec!["info", &out, &out],
         vec!["snap", &out, "--x-min", "0"],

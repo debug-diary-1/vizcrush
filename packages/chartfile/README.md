@@ -9,7 +9,9 @@ the bytes behind the pixel columns on screen, with HTTP range requests against a
 The format is specified in [`docs/reference/chart-file-format.md`](../../docs/reference/chart-file-format.md);
 the decision record is [ADR 0005](../../docs/adr/0005-chart-file-and-viewport-index.md). The Rust
 crate `vizcrush-chartfile` implements the same format, and the two are tested against each other
-byte for byte (`node packages/chartfile/scripts/conformance.mjs`).
+byte for byte: `node packages/chartfile/scripts/conformance.mjs` runs every case and needs the CLI
+(`cargo build --release -p vizcrush-chartfile`; `--allow-missing` skips instead of failing), and
+`pnpm test` runs a subset whenever `target/release/vzc` exists.
 
 This package is private: it is not published to npm until the maintainer decides its name.
 
@@ -68,13 +70,20 @@ optional `transferred()` method.
   reduced for any column boundaries. Exact.
 - `approximate`: anything else. Whole buckets of one level: no point is lost, and each is drawn in
   its own pixel column or the one to its left. If a bucket would reach further than that, the answer
-  is `raw` instead, whatever `rawLimit` is.
+  is `raw` instead, whatever `rawLimit` is: `rawLimit` is the size up to which a viewport is read
+  raw, not a cap on what a call may read. Such a viewport is fetched and reduced 65,536 points at a
+  time, so memory stays bounded while the bytes fetched are whatever the points take.
 
 "Exact" means identical pixels to drawing the raw points as a one-pixel line without anti-aliasing.
 The result also carries the per-column `first`, `last`, `min`, `max`, `xFirst`, `xLast` and `count`,
 and the `requests` and `bytesFetched` the call cost. Bytes are cached in 16 KiB blocks (64 MiB,
 least recently used first out); `prefetch(viewport)` warms the cache for a neighbouring viewport, and
 both calls take an `AbortSignal`.
+
+A file that contradicts itself is refused, at `open` (a header over 64 MiB, sections that overlap,
+start inside the header or run past the end of the file) or by the `view` that meets the damage
+(level records or directory entries out of order, a point index outside the series). `httpSource`
+refuses a `206` whose `Content-Range` or body is not the range it asked for.
 
 ## Building a file
 

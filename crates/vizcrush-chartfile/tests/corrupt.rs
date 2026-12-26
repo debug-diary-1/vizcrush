@@ -260,6 +260,92 @@ fn inconsistent_headers_are_rejected_with_a_reason() {
             );
         }
     }
+    // Sections that start inside the header, or overlap another section.
+    for file in [&uniform, &explicit] {
+        let header = open(file).header().clone();
+        let y = format!(
+            "\"offset\":{},\"byteLength\":{}",
+            header.y.offset, header.y.byte_length
+        );
+        let move_y = |to: u64| {
+            let moved = y.replacen(&header.y.offset.to_string(), &to.to_string(), 1);
+            with_header(file, |text| text.replacen(&y, &moved, 1))
+        };
+        // 16 and 24 are aligned and inside the file, but inside the header.
+        for inside in [16u64, 24, 64] {
+            let message = Reader::open(move_y(inside).as_slice())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                message.contains("inside the header"),
+                "y.offset {inside}: {message}"
+            );
+        }
+        // Raw y laid over the first level, and over the middle of the last one.
+        let first = &header.levels[0];
+        let last = &header.levels[header.levels.len() - 1];
+        for over in [first.offset, last.offset + 8] {
+            let message = Reader::open(move_y(over).as_slice())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(message.contains("overlap"), "y.offset {over}: {message}");
+        }
+        // Two levels at the same place.
+        let second = &header.levels[1];
+        let from = format!(
+            "\"offset\":{},\"byteLength\":{}",
+            second.offset, second.byte_length
+        );
+        let to = from.replacen(&second.offset.to_string(), &first.offset.to_string(), 1);
+        let bad = with_header(file, |text| text.replacen(&from, &to, 1));
+        let message = Reader::open(bad.as_slice()).err().unwrap().to_string();
+        assert!(message.contains("overlap"), "{message}");
+        // byteLength that disagrees with records * recordBytes.
+        let from = format!("\"byteLength\":{}", first.byte_length);
+        let to = format!("\"byteLength\":{}", first.byte_length + 8);
+        let bad = with_header(file, |text| text.replacen(&from, &to, 1));
+        let message = Reader::open(bad.as_slice()).err().unwrap().to_string();
+        assert!(
+            message.contains("byteLength does not match records"),
+            "{message}"
+        );
+    }
+    // In explicit mode: raw y over raw x, a directory over its level.
+    {
+        let header = open(&explicit).header().clone();
+        let (x_offset, x_len) = match header.x {
+            vizcrush_chartfile::XInfo::Explicit {
+                offset,
+                byte_length,
+                ..
+            } => (offset, byte_length),
+            _ => panic!("explicit expected"),
+        };
+        assert!(x_len >= 16);
+        // Raw y moved back so that it starts inside raw x (it still ends
+        // before the end of the file).
+        let from = format!(
+            "\"offset\":{},\"byteLength\":{}",
+            header.y.offset, header.y.byte_length
+        );
+        let to = format!(
+            "\"offset\":{},\"byteLength\":{}",
+            x_offset + 8,
+            header.y.byte_length
+        );
+        let bad = with_header(&explicit, |text| text.replacen(&from, &to, 1));
+        let message = Reader::open(bad.as_slice()).err().unwrap().to_string();
+        assert!(message.contains("raw x and raw y overlap"), "{message}");
+        let level = &header.levels[0];
+        let dir = level.dir.as_ref().unwrap();
+        let from = format!("\"dir\":{{\"offset\":{}", dir.offset);
+        let to = format!("\"dir\":{{\"offset\":{}", level.offset);
+        let bad = with_header(&explicit, |text| text.replacen(&from, &to, 1));
+        let message = Reader::open(bad.as_slice()).err().unwrap().to_string();
+        assert!(message.contains("overlap"), "{message}");
+    }
     // Not JSON at all, a byte-order mark, invalid UTF-8.
     let garbage = with_header(&uniform, |text| {
         text.replacen("{\"format\"", "[\"format\"", 1)

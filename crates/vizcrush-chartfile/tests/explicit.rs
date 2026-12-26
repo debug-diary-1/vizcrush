@@ -414,7 +414,7 @@ fn spilling_to_disk_gives_the_same_bytes() {
 fn other_bases_follow_the_same_rule() {
     let xs = bursty_x(8000, 23);
     let ys = series(8000, 24, Dtype::I32);
-    for base in [1u64, 2, 7, 64, 1000] {
+    for base in [2u64, 6, 64, 1000] {
         let file = explicit_file(
             &xs,
             &ys,
@@ -683,15 +683,24 @@ fn builder_rejects_bad_input() {
     // Lengths must agree; the span must be a finite double.
     assert!(build(&[1.0, 2.0], &[0.0; 3], &ok).is_err());
     assert!(build(&[-f64::MAX, f64::MAX], &[0.0; 2], &ok).is_err());
-    assert!(build(
-        &[1.0, 2.0],
-        &[0.0; 2],
-        &BuildOptions {
-            base: 0,
-            ..ok.clone()
-        }
-    )
-    .is_err());
+    // The base is an even integer from 2 to 2^20, as in uniform mode.
+    for base in [0u64, 1, 7, 63, (1 << 20) + 2, 1 << 30] {
+        let options = BuildOptions { base, ..ok.clone() };
+        let message = build(&[1.0, 2.0], &[0.0; 2], &options)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("even integer from 2 to 1048576"),
+            "base {base}: {message}"
+        );
+    }
+    for base in [2u64, 64, 1 << 20] {
+        let options = BuildOptions { base, ..ok.clone() };
+        assert!(
+            build(&[1.0, 2.0], &[0.0; 2], &options).is_ok(),
+            "base {base}"
+        );
+    }
     // A truncated x file.
     let mut x = Cursor::new(f64_bytes(&[1.0, 2.0])[..15].to_vec());
     assert!(build_explicit(

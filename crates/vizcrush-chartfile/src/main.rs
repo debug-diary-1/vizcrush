@@ -63,6 +63,14 @@ fn usage<T>(message: impl Into<String>) -> Result<T, Failure> {
     Err(Failure::Usage(message.into()))
 }
 
+/// `--base`: an even integer from 2 to 2^20 in both modes (spec §2.3).
+fn check_base(base: u64) -> Result<(), Failure> {
+    if base < 2 || !base.is_multiple_of(2) || base > vizcrush_chartfile::build::MAX_BASE {
+        return usage("--base must be an even integer from 2 to 1048576");
+    }
+    Ok(())
+}
+
 /// Parsed command line: positionals and `--name value` options in order.
 struct Args {
     positional: Vec<String>,
@@ -179,6 +187,25 @@ impl Args {
         }
     }
 
+    /// An option that must fit a narrower integer: out of range is a usage
+    /// error, never a wrapped value.
+    fn narrow<T: TryFrom<u64>>(&self, name: &str) -> Result<Option<T>, Failure> {
+        match self.unsigned(name)? {
+            None => Ok(None),
+            Some(v) => match T::try_from(v) {
+                Ok(v) => Ok(Some(v)),
+                Err(_) => usage(format!("option {name}: {v} is too large")),
+            },
+        }
+    }
+
+    fn required_narrow<T: TryFrom<u64>>(&self, name: &str) -> Result<T, Failure> {
+        match self.narrow(name)? {
+            Some(v) => Ok(v),
+            None => usage(format!("missing required option {name}")),
+        }
+    }
+
     fn required_unsigned(&self, name: &str) -> Result<u64, Failure> {
         match self.unsigned(name)? {
             Some(v) => Ok(v),
@@ -256,6 +283,7 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
     let out_path = PathBuf::from(args.required("--out")?);
     let mut options = BuildOptions::default();
     if let Some(base) = args.unsigned("--base")? {
+        check_base(base)?;
         options.base = base;
     }
     let mut meta = Vec::new();
@@ -290,8 +318,8 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
         if args.has("--y") || args.has("--x") {
             return usage("--csv cannot be combined with --y or --x");
         }
-        let x_col = args.unsigned("--x-col")?.map(|c| c as usize);
-        let y_col = args.required_unsigned("--y-col")? as usize;
+        let x_col: Option<usize> = args.narrow("--x-col")?;
+        let y_col: usize = args.required_narrow("--y-col")?;
         let dtype = dtype_option(&args, Some(Dtype::F64))?;
         if x_col.is_some() == uniform.is_some() {
             return usage("give either --x-col (explicit x) or --start and --step (uniform x)");
@@ -486,7 +514,7 @@ fn cmd_query(raw: &[String]) -> Result<(), Failure> {
             )
         }
         (true, false) => {
-            let level = args.required_unsigned("--level")? as usize;
+            let level: usize = args.required_narrow("--level")?;
             let first_text = args.required("--first-bucket")?;
             let first_bucket = match first_text.parse::<i64>() {
                 Ok(v) => v,
@@ -528,8 +556,8 @@ fn cmd_verify(raw: &[String]) -> Result<(), Failure> {
     if let Some(viewports) = args.unsigned("--viewports")? {
         options.viewports = viewports;
     }
-    if let Some(seed) = args.unsigned("--seed")? {
-        options.seed = seed as u32;
+    if let Some(seed) = args.narrow::<u32>("--seed")? {
+        options.seed = seed;
     }
     if args.has("--any-ladder") {
         if args.has("--base") {
@@ -537,9 +565,7 @@ fn cmd_verify(raw: &[String]) -> Result<(), Failure> {
         }
         options.ladder_base = None;
     } else if let Some(base) = args.unsigned("--base")? {
-        if base == 0 {
-            return usage("--base must be at least 1");
-        }
+        check_base(base)?;
         options.ladder_base = Some(base);
     }
     let mut reader = open_reader(path)?;

@@ -40,7 +40,8 @@ export function httpSource(url: string, init?: RequestInit): ByteSource {
     const headers = new Headers(init?.headers);
     headers.set("Range", `bytes=${offset}-${offset + length - 1}`);
     const response = await fetch(url, { ...init, headers, signal: signal ?? init?.signal });
-    const range = /\/(\d+)\s*$/.exec(response.headers.get("Content-Range") ?? "");
+    const contentRange = response.headers.get("Content-Range");
+    const range = /\/(\d+)\s*$/.exec(contentRange ?? "");
     if (response.status === 200) {
       whole = new Uint8Array(await response.arrayBuffer());
       total = whole.length;
@@ -55,9 +56,37 @@ export function httpSource(url: string, init?: RequestInit): ByteSource {
     if (response.status !== 206) {
       throw new Error(`vzc: HTTP ${response.status} ${response.statusText} for ${url}`);
     }
-    if (range) total = Number(range[1]);
     const body = new Uint8Array(await response.arrayBuffer());
     bytesDownloaded += body.length;
+    // A 206 may carry any range the server liked. Only the one asked for,
+    // cut short by nothing but the end of the file, is an answer.
+    const asked = `bytes ${offset}-${offset + length - 1}`;
+    const wrong = (problem: string): never => {
+      throw new Error(`vzc: ${url} answered a request for ${asked} with ${problem}`);
+    };
+    let expected = length;
+    if (contentRange !== null) {
+      const got = /^\s*bytes\s+(\d+)-(\d+)\/(\d+|\*)\s*$/i.exec(contentRange);
+      if (!got) wrong(`an unreadable Content-Range "${contentRange}"`);
+      const [first, last] = [Number(got![1]), Number(got![2])];
+      const size = got![3] === "*" ? total : Number(got![3]);
+      if (total !== undefined && size !== total) {
+        wrong(`a file of ${size} bytes, which had ${total} before (did it change?)`);
+      }
+      const end = Math.min(offset + length, size ?? Infinity);
+      if (first !== offset || last + 1 !== end) wrong(`Content-Range "${contentRange}"`);
+      total = size;
+      expected = end - offset;
+    } else if (total !== undefined) {
+      expected = Math.min(length, total - offset);
+    }
+    // Without a readable Content-Range and before the size is known, a
+    // short body can only be the end of the file; a long one is never right.
+    if (
+      contentRange === null && total === undefined ? body.length > length : body.length !== expected
+    ) {
+      wrong(`a body of ${body.length} bytes where ${expected} were due`);
+    }
     return body;
   };
 

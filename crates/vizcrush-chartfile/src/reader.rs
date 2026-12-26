@@ -297,7 +297,7 @@ impl<S: Source> Reader<S> {
         if header_len > MAX_HEADER {
             return format_err("header is larger than 64 MiB");
         }
-        let mut raw = vec![0u8; header_len as usize];
+        let mut raw = zeroed(header_len)?;
         src.read_at(PREAMBLE, &mut raw)?;
         let header_json = match String::from_utf8(raw) {
             Ok(text) => text,
@@ -307,7 +307,7 @@ impl<S: Source> Reader<S> {
             return format_err("header starts with a byte-order mark");
         }
         let header = Header::parse(&header_json)?;
-        header.validate(len)?;
+        header.validate(len, header_len)?;
         let dirs = vec![None; header.levels.len()];
         Ok(Reader {
             src,
@@ -344,7 +344,7 @@ impl<S: Source> Reader<S> {
             Some(end) if end <= self.len => {}
             _ => return format_err("read outside the file"),
         }
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = zeroed(len)?;
         self.src.read_at(offset, &mut buf)?;
         self.requests += 1;
         self.bytes += len;
@@ -370,7 +370,7 @@ impl<S: Source> Reader<S> {
         let dtype = self.header.y.dtype;
         let size = dtype.size();
         let raw = self.fetch(self.header.y.offset + i0 * size, (i1 - i0) * size)?;
-        let mut out = Vec::new();
+        let mut out = with_room(i1 - i0)?;
         dtype.decode_into(&raw, &mut out);
         Ok(out)
     }
@@ -380,11 +380,13 @@ impl<S: Source> Reader<S> {
         self.check_range(i0, i1)?;
         match self.header.x {
             XInfo::Uniform { start, step } => {
-                Ok((i0..i1).map(|i| start + i as f64 * step).collect())
+                let mut out = with_room(i1 - i0)?;
+                out.extend((i0..i1).map(|i| start + i as f64 * step));
+                Ok(out)
             }
             XInfo::Explicit { offset, .. } => {
                 let raw = self.fetch(offset + i0 * 8, (i1 - i0) * 8)?;
-                let mut out = Vec::new();
+                let mut out = with_room(i1 - i0)?;
                 Dtype::F64.decode_into(&raw, &mut out);
                 Ok(out)
             }
@@ -409,13 +411,14 @@ impl<S: Source> Reader<S> {
         }
         let raw = self.fetch(info.offset + r0 * rb, (r1 - r0) * rb)?;
         let dtype = self.header.y.dtype;
-        let size = dtype.size() as usize;
+        let size = to_usize(dtype.size())?;
+        let record_len = to_usize(rb)?;
         let n = self.header.count;
-        let mut out = Vec::with_capacity((r1 - r0) as usize);
+        let mut out = with_room(r1 - r0)?;
         match self.header.x {
             XInfo::Uniform { start, step } => {
                 let bucket = info.bucket as u64;
-                for (i, rec) in raw.chunks_exact(rb as usize).enumerate() {
+                for (i, rec) in raw.chunks_exact(record_len).enumerate() {
                     let k = r0 + i as u64;
                     let begin = k * bucket;
                     let end = (begin + bucket).min(n);
@@ -431,7 +434,7 @@ impl<S: Source> Reader<S> {
                 }
             }
             XInfo::Explicit { .. } => {
-                for rec in raw.chunks_exact(rb as usize) {
+                for rec in raw.chunks_exact(record_len) {
                     out.push(Record {
                         x_first: Dtype::F64.decode(rec),
                         x_last: Dtype::F64.decode(&rec[8..]),
@@ -458,7 +461,7 @@ impl<S: Source> Reader<S> {
                 None => return invalid("uniform levels have no directory"),
             };
             let raw = self.fetch(dir.offset, dir.byte_length)?;
-            let mut values = Vec::new();
+            let mut values = with_room(dir.byte_length / 8)?;
             Dtype::F64.decode_into(&raw, &mut values);
             self.dirs[level] = Some(values);
         }
@@ -588,7 +591,7 @@ impl<S: Source> Reader<S> {
             ));
         }
         let before = (self.requests, self.bytes);
-        let mut columns = Columns::new(width as usize);
+        let mut columns = Columns::new(to_usize(width)?);
         let k0 = i128::from(aligned.first_bucket);
         let m = i128::from(aligned.buckets_per_column);
         let k_end = k0 + i128::from(width) * m;
@@ -674,7 +677,7 @@ impl<S: Source> Reader<S> {
                     // Every bucket overlapping the viewport: (k+1)*S > b_0 and k*S < b_width.
                     let r0 = edge(0) / bucket;
                     let r1 = edge(width).div_ceil(bucket);
-                    let mut columns = Columns::new(width as usize);
+                    let mut columns = Columns::new(to_usize(width)?);
                     // A bucket goes to the column where it starts; one that starts
                     // before the viewport stays in column 0.
                     let mut j = 0u64;
@@ -704,7 +707,7 @@ impl<S: Source> Reader<S> {
                     }
                 }
                 let edge = move |j: u64| clipped(j, n);
-                let mut columns = Columns::new(width as usize);
+                let mut columns = Columns::new(to_usize(width)?);
                 let (b0, b1) = (edge(0), edge(width));
                 let mut j = 0u64;
                 let mut next = edge(1);
@@ -735,7 +738,7 @@ impl<S: Source> Reader<S> {
                 if i1 - i0 > raw_limit && !self.header.levels.is_empty() {
                     let level = self.pick_level(column_width / 4.0);
                     let begin = self.directory_start(level, |x_first| x_first < e0)?;
-                    let mut columns = Columns::new(width as usize);
+                    let mut columns = Columns::new(to_usize(width)?);
                     let mut j = 0u64;
                     let mut next = edge(1);
                     let mut fits = true;
@@ -772,7 +775,7 @@ impl<S: Source> Reader<S> {
                         ));
                     }
                 }
-                let mut columns = Columns::new(width as usize);
+                let mut columns = Columns::new(to_usize(width)?);
                 let mut j = 0u64;
                 let mut next = edge(1);
                 let mut i = i0;
@@ -914,6 +917,38 @@ impl<S: Source> Reader<S> {
     }
 }
 
+/// A length or count taken from a file, as a `usize`. It may not fit this
+/// platform's address space (wasm32): that is an error, never a truncation.
+fn to_usize(value: u64) -> Result<usize> {
+    match usize::try_from(value) {
+        Ok(value) => Ok(value),
+        Err(_) => invalid("that range is too large to load on this platform"),
+    }
+}
+
+/// A zero-filled buffer of `len` bytes, or an error when it cannot be
+/// addressed or allocated here.
+fn zeroed(len: u64) -> Result<Vec<u8>> {
+    let len = to_usize(len)?;
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return invalid("not enough memory to load that range");
+    }
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+/// An empty vector with room for `count` items, or an error when that many
+/// cannot be addressed or allocated here.
+fn with_room<T>(count: u64) -> Result<Vec<T>> {
+    let count = to_usize(count)?;
+    let mut out = Vec::new();
+    if out.try_reserve_exact(count).is_err() {
+        return invalid("not enough memory to load that range");
+    }
+    Ok(out)
+}
+
 fn piece_of(rec: &Record, count: u64) -> Piece {
     Piece {
         x_first: rec.x_first,
@@ -933,4 +968,31 @@ fn check_width(width: u64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{to_usize, with_room, zeroed};
+
+    #[test]
+    fn lengths_from_a_file_never_truncate() {
+        assert_eq!(to_usize(0).unwrap(), 0);
+        assert_eq!(to_usize(4096).unwrap(), 4096);
+        assert_eq!(zeroed(5).unwrap(), vec![0u8; 5]);
+        assert!(zeroed(0).unwrap().is_empty());
+        let room: Vec<f64> = with_room(3).unwrap();
+        assert!(room.is_empty() && room.capacity() >= 3);
+        // More than any address space holds: an error, not an abort and not
+        // a short buffer.
+        assert!(zeroed(u64::MAX).is_err());
+        assert!(zeroed(1 << 63).is_err());
+        assert!(with_room::<f64>(u64::MAX / 2).is_err());
+        assert!(with_room::<u8>(u64::MAX).is_err());
+        // On a 32-bit target (wasm32) 2^32 + 16 used to become 16.
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert!(to_usize((1 << 32) + 16).is_err());
+            assert!(zeroed((1 << 32) + 16).is_err());
+        }
+    }
 }

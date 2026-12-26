@@ -354,9 +354,21 @@ impl Header {
         })
     }
 
-    /// Check the header against the format rules and the length of the file.
-    pub fn validate(&self, file_len: u64) -> Result<()> {
+    /// Check the header against the format rules, its own length in bytes
+    /// and the length of the file: every section must lie between the end of
+    /// the header and the end of the file, and no two may overlap.
+    pub fn validate(&self, file_len: u64, header_len: u64) -> Result<()> {
         let n = self.count;
+        let data_start = PREAMBLE.saturating_add(header_len);
+        // Non-empty sections, for the overlap check at the end.
+        let mut sections: Vec<(u64, u64, String)> = Vec::new();
+        let mut section = |offset: u64, len: u64, what: &str| -> Result<()> {
+            check_section(offset, len, data_start, file_len, what)?;
+            if len > 0 {
+                sections.push((offset, len, what.to_string()));
+            }
+            Ok(())
+        };
         let size = self.y.dtype.size();
         if self.record_bytes != record_bytes(self.mode, self.y.dtype) {
             return format_err(format!(
@@ -370,7 +382,7 @@ impl Header {
         if Some(self.y.byte_length) != n.checked_mul(size) {
             return format_err("y.byteLength does not match count");
         }
-        section(self.y.offset, self.y.byte_length, file_len, "raw y")?;
+        section(self.y.offset, self.y.byte_length, "raw y")?;
         match &self.x {
             XInfo::Uniform { start, step } => {
                 if !start.is_finite() || !step.is_finite() || *step <= 0.0 {
@@ -386,7 +398,7 @@ impl Header {
                 if Some(*byte_length) != n.checked_mul(8) {
                     return format_err("x.byteLength does not match count");
                 }
-                section(*offset, *byte_length, file_len, "raw x")?;
+                section(*offset, *byte_length, "raw x")?;
                 if n > 0 && (!min.is_finite() || !max.is_finite() || min > max) {
                     return format_err("x.min and x.max must be finite and ordered");
                 }
@@ -414,7 +426,7 @@ impl Header {
             if Some(level.byte_length) != level.records.checked_mul(self.record_bytes) {
                 return format_err(format!("{what}: byteLength does not match records"));
             }
-            section(level.offset, level.byte_length, file_len, &what)?;
+            section(level.offset, level.byte_length, &what)?;
             match self.mode {
                 Mode::Uniform => {
                     if level.bucket.fract() != 0.0 || level.bucket >= MAX_SAFE as f64 {
@@ -441,13 +453,14 @@ impl Header {
                             "{what}: dir.byteLength does not match records"
                         ));
                     }
-                    section(
-                        dir.offset,
-                        dir.byte_length,
-                        file_len,
-                        &format!("{what} directory"),
-                    )?;
+                    section(dir.offset, dir.byte_length, &format!("{what} directory"))?;
                 }
+            }
+        }
+        sections.sort();
+        for pair in sections.windows(2) {
+            if pair[0].0 + pair[0].1 > pair[1].0 {
+                return format_err(format!("{} and {} overlap", pair[0].2, pair[1].2));
             }
         }
         Ok(())
@@ -459,12 +472,17 @@ impl Header {
     }
 }
 
-fn section(offset: u64, len: u64, file_len: u64, what: &str) -> Result<()> {
+fn check_section(offset: u64, len: u64, data_start: u64, file_len: u64, what: &str) -> Result<()> {
     if !offset.is_multiple_of(8) {
         return format_err(format!("{what}: offset {offset} is not a multiple of 8"));
     }
+    if offset < data_start {
+        return format_err(format!(
+            "{what}: offset {offset} lies inside the header (which ends at byte {data_start})"
+        ));
+    }
     match offset.checked_add(len) {
-        Some(end) if end <= file_len && offset >= PREAMBLE => Ok(()),
+        Some(end) if end <= file_len => Ok(()),
         _ => format_err(format!(
             "{what}: bytes {offset}+{len} lie outside the file ({file_len} bytes)"
         )),
