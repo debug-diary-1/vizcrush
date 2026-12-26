@@ -91,7 +91,14 @@
           return { x, y };
         };
 
+        // Every page of the buffer is written once, here, outside any timed
+        // call: a typed array that was never written is backed by one shared
+        // page of zeros, and reading it would flush nothing.
+        const FLUSH_PAGE_VALUES = 4096 / 8;
         const flushBuffer = new Float64Array(CACHE_FLUSH_BYTES / 8);
+        for (let index = 0; index < flushBuffer.length; index += FLUSH_PAGE_VALUES) {
+          flushBuffer[index] = 1;
+        }
         let flushed = 0;
         const flushCaches = () => {
           let sum = 0;

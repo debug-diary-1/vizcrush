@@ -162,18 +162,20 @@ A writer may store any set of levels. The default ladder, with base `B = 64`
 - explicit: widths `D0 * 2^j` and `1.5 * D0 * 2^j`, keeping every width with at
   least two non-empty buckets. `origin` is `x_0`. With
   `span = x_{n-1} - x_0`, let `c_p` be the number of non-empty buckets of width
-  `span / 2^p`, and let `P` be the largest `p` in `1 … 52` with
-  `c_p <= ceil(n / B)`. `D0 = span / 2^p` for the smallest `p` with
+  `span / 2^p`, and let `P` be the largest `p` in `1 … 52` such that
+  `c_q <= ceil(n / B)` for every `q` from 1 to `p`: the search stops at the
+  first `p` that fails, and a `p` whose width rounds to zero fails. `D0 = span / 2^p` for the smallest `p` with
   `c_p = c_P`: halving the width further would not separate any more points,
-  which matters when many points share an `x`. `c_p` never decreases with `p`,
-  so the search for `P` stops at the first `p` that fails. `span / 2^p` is one
-  division by an exact power of two; `1.5 * D0` is rounded once and then scaled
-  by exact powers of two. If `span` is zero or no such `p` exists the file has
+  which matters when many points share an `x`. `span / 2^p` is one division by
+  an exact power of two; `1.5 * D0` is rounded once and then scaled by exact
+  powers of two. Two widths that round to the same double are one level. If `span` is zero or no such `p` exists, the file has
   no levels and every viewport is answered from the raw columns.
 
 A writer rejects non-finite values, decreasing `x`, a uniform `step` that is
 not a positive finite number, and a series whose last `x` or whose `span`
-overflows.
+overflows. The header is at most 64 MiB; a writer refuses metadata that would
+make it larger, and a reader refuses a longer one. A reader rejects a stored
+value that is not finite, in a record or in the raw columns.
 
 Consecutive sizes differ by 1.33× or 1.5×, so there is an exact level for every
 zoom step of that size, and the levels together cost about 21% of a raw column

@@ -20,6 +20,7 @@ pub mod header;
 pub mod json;
 pub mod reader;
 pub mod reference;
+pub mod scratch;
 pub mod verify;
 
 pub use build::{build_explicit, build_uniform, BuildOptions, BuildSummary};

@@ -1,6 +1,7 @@
 import {
   DTYPES,
   MAGIC,
+  MAX_HEADER_BYTES,
   PREFIX_BYTES,
   recordBytesFor,
   toHostOrder,
@@ -146,17 +147,22 @@ function explicitLevels(x: Float64Array, y: YArray, base: number, dtype: Dtype):
   const origin = x[0];
   const span = x[n - 1] - origin;
   const limit = Math.ceil(n / base);
-  // P is the largest p in 1…52 whose bucket count c_p fits the limit; D0 is
-  // span / 2^p for the smallest p with c_p = c_P. Halving the width never
-  // merges buckets, so c_p only grows: the first p that fails ends the
-  // search, and D0 is the width at which the count last grew. Once every
-  // distinct x has its own bucket the count cannot grow again.
+  // Spec 2.3: c_p is the number of non-empty buckets of width span / 2^p. P
+  // is the largest p in 1…52 such that every c_q, q <= p, fits the limit:
+  // the first p that does not fit, or whose width rounds to zero, ends the
+  // search. D0 is span / 2^p for the smallest p with c_p = c_P.
+  //
+  // While the widths are exact (always, unless they are subnormal) halving
+  // one never merges buckets, so c_p only grows and cannot pass the number
+  // of distinct x: once it gets there, the rest of the search is known. A
+  // width that had to be rounded can merge buckets again, so then every p is
+  // counted.
   let distinct = 1;
   for (let i = 1; i < n; i++) if (x[i] !== x[i - 1]) distinct++;
-  let d0 = 0;
-  let count = 0;
-  for (let p = 1; p <= 52 && span > 0 && count < distinct; p++) {
-    const d = span / Math.pow(2, p);
+  const exact = (span / 2 ** 52) * 2 ** 52 === span;
+  const counts: number[] = [];
+  for (let p = 1; p <= 52 && span > 0; p++) {
+    const d = span / 2 ** p;
     if (!(d > 0)) break;
     let buckets = 0;
     let current = NaN;
@@ -168,12 +174,11 @@ function explicitLevels(x: Float64Array, y: YArray, base: number, dtype: Dtype):
       }
     }
     if (buckets > limit) break;
-    if (buckets > count) {
-      count = buckets;
-      d0 = d;
-    }
+    counts.push(buckets);
+    if (exact && buckets === distinct) break;
   }
-  if (d0 === 0) return [];
+  if (counts.length === 0) return [];
+  const d0 = span / 2 ** (counts.indexOf(counts[counts.length - 1]) + 1);
 
   const size = DTYPES[dtype].BYTES_PER_ELEMENT;
   const recordBytes = recordBytesFor("explicit", size);
@@ -201,7 +206,18 @@ function explicitLevels(x: Float64Array, y: YArray, base: number, dtype: Dtype):
       levels.push({ bucket: d, records, data, dir: fileBytes(dir) });
     }
   }
-  return levels.sort((a, b) => b.bucket - a.bucket);
+  // Coarsest first. 1.5 * D0 can round to a width the other chain has too
+  // (subnormal widths only): two widths that are one double are one level.
+  return levels
+    .sort((a, b) => b.bucket - a.bucket)
+    .filter((level, i, all) => i === 0 || level.bucket !== all[i - 1].bucket);
+}
+
+/** The header is at most 64 MiB (spec 2.3); only `meta` can make it longer. */
+function headerTooLong(bytes: number): RangeError {
+  return new RangeError(
+    `vzc: the header would be ${bytes} bytes or more, over the 64 MiB limit of the format; shorten meta`,
+  );
 }
 
 /** Largest ladder base `B` the format allows (spec 2.3). */
@@ -238,8 +254,13 @@ export function buildChartFile(input: BuildInput): Uint8Array {
   if (!Number.isInteger(base) || base < 2 || base > MAX_BASE || base % 2 !== 0) {
     throw new RangeError(`vzc: base must be an even integer from 2 to ${MAX_BASE}, got ${base}`);
   }
+  // Characters are a lower bound on the header's bytes: refuse an oversized
+  // meta before any level is built.
+  let metaLength = 0;
   for (const [key, value] of Object.entries(meta ?? {})) {
     if (typeof value !== "string") throw new TypeError("vzc: meta values must be strings");
+    metaLength += key.length + value.length;
+    if (metaLength > MAX_HEADER_BYTES) throw headerTooLong(metaLength);
     // An unpaired surrogate has no UTF-8 form: the header could not say it.
     if (!wellFormed(key) || !wellFormed(value)) {
       throw new RangeError(
@@ -329,6 +350,7 @@ export function buildChartFile(input: BuildInput): Uint8Array {
       ...(meta ? { meta } : {}),
     };
     const encoded = new TextEncoder().encode(JSON.stringify(header));
+    if (encoded.length > MAX_HEADER_BYTES) throw headerTooLong(encoded.length);
     const settled = encoded.length === headerBytes.length;
     headerBytes = encoded;
     if (settled) break;

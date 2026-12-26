@@ -1,8 +1,17 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createStaticServer, parseArgs, parseRange, planResponse, resolveMount } from "./serve.mjs";
+import {
+  confineToMount,
+  createStaticServer,
+  entityTag,
+  ifRangeHolds,
+  parseArgs,
+  parseRange,
+  planResponse,
+  resolveMount,
+} from "./serve.mjs";
 
 describe("parseRange", () => {
   it("sends the whole resource when the header is absent, foreign or malformed", () => {
@@ -100,6 +109,51 @@ describe("planResponse", () => {
     expect(plan.status).toBe(200);
     expect(plan.headers).toEqual({ "Accept-Ranges": "none", "Content-Length": "100" });
     expect([plan.start, plan.end]).toEqual([0, 99]);
+  });
+});
+
+describe("If-Range", () => {
+  const etag = '"3e8-18c5a9e1f00"';
+
+  it("lets a range through only for the current strong entity tag", () => {
+    expect(ifRangeHolds(undefined, etag)).toBe(true);
+    expect(ifRangeHolds("", etag)).toBe(true);
+    expect(ifRangeHolds(etag, etag)).toBe(true);
+    expect(ifRangeHolds(` ${etag} `, etag)).toBe(true);
+    expect(ifRangeHolds('"3e8-18c5a9e1f01"', etag)).toBe(false);
+    // If-Range compares strongly: a weak tag never matches, even its own.
+    expect(ifRangeHolds(`W/${etag}`, etag)).toBe(false);
+    expect(ifRangeHolds(`W/${etag}`, `W/${etag}`.slice(2))).toBe(false);
+    // No Last-Modified is sent, so no date can be the current validator.
+    expect(ifRangeHolds("Sat, 26 Dec 2026 02:00:00 GMT", etag)).toBe(false);
+    expect(ifRangeHolds(etag, undefined)).toBe(false);
+  });
+
+  it("answers a stale validator with 200 and the whole resource", () => {
+    const fresh = planResponse("bytes=10-19", 1000, { etag, ifRange: etag });
+    expect(fresh.status).toBe(206);
+    expect(fresh.headers.ETag).toBe(etag);
+    expect(fresh.headers["Content-Range"]).toBe("bytes 10-19/1000");
+
+    const stale = planResponse("bytes=10-19", 1000, { etag, ifRange: '"old"' });
+    expect(stale.status).toBe(200);
+    expect(stale.length).toBe(1000);
+    expect(stale.headers.ETag).toBe(etag);
+    expect(stale.headers["Content-Range"]).toBeUndefined();
+    // Ranges are still on offer; only this request's validator was stale.
+    expect(stale.headers["Accept-Ranges"]).toBe("bytes");
+    // A range that could not be satisfied is not an error then either.
+    expect(planResponse("bytes=5000-", 1000, { etag, ifRange: '"old"' }).status).toBe(200);
+  });
+
+  it("derives the tag from size and modification time", () => {
+    expect(entityTag({ size: 1000, mtimeMs: 1700000000000.4 })).toBe('"3e8-18bcfe56800"');
+    expect(entityTag({ size: 1001, mtimeMs: 1700000000000 })).not.toBe(
+      entityTag({ size: 1000, mtimeMs: 1700000000000 }),
+    );
+    expect(entityTag({ size: 1000, mtimeMs: 1700000000001 })).not.toBe(
+      entityTag({ size: 1000, mtimeMs: 1700000000000 }),
+    );
   });
 });
 
@@ -226,7 +280,7 @@ describe("server", () => {
     expect((await fetch(`${origin}/data.vzc`, { method: "POST" })).status).toBe(405);
     const preflight = await fetch(`${origin}/data.vzc`, { method: "OPTIONS" });
     expect(preflight.status).toBe(204);
-    expect(preflight.headers.get("access-control-allow-headers")).toBe("Range");
+    expect(preflight.headers.get("access-control-allow-headers")).toBe("Range, If-Range");
   });
 
   it("serves index.html for a directory and exposes the log", async () => {
@@ -265,5 +319,120 @@ describe("server", () => {
     } finally {
       await slow.close();
     }
+  });
+
+  it("paces a response shorter than one chunk at the configured rate", async () => {
+    // 16 kbit/s is 2 bytes per millisecond: 1000 bytes are due over 500 ms,
+    // and half of them not before 250 ms.
+    const slow = createStaticServer({ root: directory, kbps: 16 });
+    const { origin: slowOrigin } = await slow.listen(0);
+    try {
+      const response = await fetch(`${slowOrigin}/data.vzc`);
+      const started = performance.now();
+      const reader = response.body.getReader();
+      let received = 0;
+      let halfAt = null;
+      const parts = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        received += value.length;
+        if (halfAt === null && received >= 500) halfAt = performance.now() - started;
+      }
+      const took = performance.now() - started;
+      expect(Buffer.concat(parts)).toEqual(body);
+      expect(took).toBeGreaterThanOrEqual(400);
+      expect(took).toBeLessThan(5000);
+      expect(halfAt).toBeGreaterThanOrEqual(150);
+      expect(slow.log.entries[0]).toMatchObject({ status: 200, bytes: 1000 });
+    } finally {
+      await slow.close();
+    }
+  });
+
+  it("sends a strong ETag and serves a range only while If-Range still matches", async () => {
+    const whole = await fetch(`${origin}/data.vzc`, { method: "HEAD" });
+    const etag = whole.headers.get("etag");
+    expect(etag).toBe(entityTag(statSync(join(directory, "data.vzc"))));
+    expect(etag).toMatch(/^"[0-9a-f]+-[0-9a-f]+"$/u);
+    expect(whole.headers.get("access-control-expose-headers")).toContain("ETag");
+
+    const current = await fetch(`${origin}/data.vzc`, {
+      headers: { Range: "bytes=100-299", "If-Range": etag },
+    });
+    expect(current.status).toBe(206);
+    expect(current.headers.get("etag")).toBe(etag);
+    expect(Buffer.from(await current.arrayBuffer())).toEqual(body.subarray(100, 300));
+
+    const stale = await fetch(`${origin}/data.vzc`, {
+      headers: { Range: "bytes=100-299", "If-Range": '"0-0"' },
+    });
+    expect(stale.status).toBe(200);
+    expect(stale.headers.get("content-range")).toBeNull();
+    expect(stale.headers.get("etag")).toBe(etag);
+    expect(Buffer.from(await stale.arrayBuffer())).toEqual(body);
+  });
+
+  it("gives a file that was rewritten a new ETag, so an old If-Range gets the whole file", async () => {
+    const path = join(directory, "changing.vzc");
+    writeFileSync(path, body.subarray(0, 600));
+    const before = (await fetch(`${origin}/changing.vzc`, { method: "HEAD" })).headers.get("etag");
+    writeFileSync(path, body.subarray(0, 700));
+    const after = await fetch(`${origin}/changing.vzc`, {
+      headers: { Range: "bytes=0-9", "If-Range": before },
+    });
+    expect(after.status).toBe(200);
+    expect(after.headers.get("etag")).not.toBe(before);
+    expect((await after.arrayBuffer()).byteLength).toBe(700);
+  });
+});
+
+describe("symbolic links", () => {
+  let base;
+  let instance;
+  let origin;
+
+  beforeAll(async () => {
+    base = mkdtempSync(join(tmpdir(), "vzc-serve-links-"));
+    mkdirSync(join(base, "mount", "inner"), { recursive: true });
+    mkdirSync(join(base, "outside"));
+    writeFileSync(join(base, "outside", "secret.txt"), "outside the mount");
+    writeFileSync(join(base, "mount", "inner", "data.txt"), "inside the mount");
+    symlinkSync(join(base, "outside", "secret.txt"), join(base, "mount", "leak.txt"));
+    symlinkSync(join(base, "outside"), join(base, "mount", "leakdir"));
+    symlinkSync(join(base, "mount", "inner", "data.txt"), join(base, "mount", "alias.txt"));
+    symlinkSync(join(base, "outside", "secret.txt"), join(base, "chosen.txt"));
+    instance = createStaticServer({
+      root: join(base, "mount"),
+      // A mount whose own target is a link is what the operator asked for.
+      mounts: { "/chosen.txt": join(base, "chosen.txt") },
+    });
+    ({ origin } = await instance.listen(0));
+  });
+
+  afterAll(async () => {
+    await instance.close();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it("does not follow a link out of the mount", async () => {
+    for (const path of ["/leak.txt", "/leakdir/secret.txt", "/leakdir/"]) {
+      const response = await fetch(`${origin}${path}`);
+      expect(response.status).toBe(404);
+      expect(await response.text()).not.toContain("outside the mount");
+    }
+    expect(await confineToMount(join(base, "mount", "leak.txt"), join(base, "mount"))).toBeNull();
+    expect(await confineToMount(join(base, "mount", "missing"), join(base, "mount"))).toBeNull();
+  });
+
+  it("follows a link that stays inside the mount, and a mount that is itself a link", async () => {
+    const alias = await fetch(`${origin}/alias.txt`);
+    expect(alias.status).toBe(200);
+    expect(await alias.text()).toBe("inside the mount");
+    expect(await (await fetch(`${origin}/inner/data.txt`)).text()).toBe("inside the mount");
+    const chosen = await fetch(`${origin}/chosen.txt`);
+    expect(chosen.status).toBe(200);
+    expect(await chosen.text()).toBe("outside the mount");
   });
 });

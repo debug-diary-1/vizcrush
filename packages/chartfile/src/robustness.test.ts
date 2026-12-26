@@ -300,6 +300,106 @@ describe("level records whose values no writer could have written", () => {
   });
 });
 
+describe("raw columns with a value no writer could have written", () => {
+  const cases: [string, number][] = [
+    ["NaN", NaN],
+    ["Infinity", Infinity],
+    ["-Infinity", -Infinity],
+  ];
+  const y64 = fixture("uniform-f64", 200_000, 51).y as Float64Array;
+  const explicitSeries = fixture("explicit-f64", 200_000, 52);
+  const files: [string, Uint8Array, Float64Array | undefined][] = [
+    ["uniform f64", buildChartFile({ y: y64 }), undefined],
+    ["uniform f32", buildChartFile({ y: Float32Array.from(y64) }), undefined],
+    ["explicit f64", buildChartFile(explicitSeries), explicitSeries.x],
+    [
+      "explicit f32",
+      buildChartFile({ x: explicitSeries.x, y: Float32Array.from(y64) }),
+      explicitSeries.x,
+    ],
+  ];
+
+  test("the bot's two-point file: NaN in raw y is an error, not an exact answer", async () => {
+    for (const x of [undefined, Float64Array.of(0, 1)]) {
+      const bytes = buildChartFile({ x, y: Float64Array.of(1, 2) });
+      const good = await open(bytes);
+      expect((await good.view({ xMin: 0, xMax: 2, width: 1 })).columns.first[0]).toBe(1);
+      new DataView(bytes.buffer).setFloat64(good.header.y.offset, NaN, true);
+      const file = await open(bytes);
+      await expect(file.view({ xMin: 0, xMax: 2, width: 1 })).rejects.toThrow(
+        /^vzc: corrupt file: y\[0\] is NaN$/,
+      );
+    }
+  });
+
+  test.each(files)("%s: any raw read that meets it throws", async (_, good, x) => {
+    const h = (await open(good)).header;
+    const float32 = h.y.dtype === "f32";
+    const at = (i: number): number => (x ? x[i] : i);
+    // First, middle and last sample of a column, and of a chunk of a forced-raw read.
+    for (const index of [100_000, 100_063, 100_064, 100_127, 65_535, 65_536, 199_999, 0]) {
+      for (const [name, value] of cases) {
+        const bytes = good.slice();
+        const data = new DataView(bytes.buffer);
+        if (float32) data.setFloat32(h.y.offset + 4 * index, value, true);
+        else data.setFloat64(h.y.offset + 8 * index, value, true);
+        const file = await open(bytes);
+        const reason = new RegExp(`^vzc: corrupt file: y\\[${index}\\] is ${name}$`);
+        const lo = Math.max(0, index - 300);
+        const hi = Math.min(199_999, index + 300);
+        await expect(
+          file.view({ xMin: at(lo), xMax: at(hi) + (x ? 1 : 0.5), width: 37 }),
+          `${index} ${name} small`,
+        ).rejects.toThrow(reason);
+        // Where the sample is not read, the damage is not seen.
+        if (index > 1000 && index < 190_000) {
+          const far = await file.view({ xMin: at(195_000), xMax: at(196_000), width: 100 });
+          expect(far.mode).toBe("raw");
+        }
+      }
+    }
+    // The whole series, raw, in chunks.
+    const bytes = good.slice();
+    const data = new DataView(bytes.buffer);
+    if (float32) data.setFloat32(h.y.offset + 4 * 150_000, NaN, true);
+    else data.setFloat64(h.y.offset + 8 * 150_000, NaN, true);
+    const file = await open(bytes);
+    await expect(
+      file.view({ xMin: at(0), xMax: at(199_999) + 1, width: 500 }, { rawLimit: 1e9 }),
+    ).rejects.toThrow(/^vzc: corrupt file: y\[150000\] is NaN$/);
+  });
+});
+
+describe("raw columns read in pieces: damage in a later piece", () => {
+  // Buckets too wide for the columns: the viewport is read raw, 65,536 points at a time.
+  const y = fixture("uniform-f64", 300_000, 61).y as Float64Array;
+  const x = fixture("explicit-f64", 300_000, 62).x!;
+
+  test.each([
+    ["uniform", buildChartFile({ y, base: 2048 }), undefined],
+    ["explicit", buildChartFile({ x, y, base: 4096 }), x],
+  ] as const)("%s", async (_, good, xs) => {
+    const h = (await open(good)).header;
+    const at = (i: number): number => (xs ? xs[i] : i);
+    const viewport = { xMin: at(1), xMax: at(299_999) + 0.5, width: 2000 };
+    const sound = new CountingSource(good);
+    const view = await (await ChartFile.open(sound)).view(viewport, { rawLimit: 1000 });
+    expect(view.mode).toBe("raw");
+    expect(sound.reads.length).toBeGreaterThanOrEqual(6);
+    // The last sample of the second piece, the first of the third, and one inside the fourth.
+    for (const index of [131_072, 131_073, 250_000]) {
+      for (const value of [NaN, -Infinity]) {
+        const bytes = good.slice();
+        new DataView(bytes.buffer).setFloat64(h.y.offset + 8 * index, value, true);
+        const file = await open(bytes);
+        await expect(file.view(viewport, { rawLimit: 1000 }), `${index}`).rejects.toThrow(
+          new RegExp(`^vzc: corrupt file: y\\[${index}\\] is ${value}$`),
+        );
+      }
+    }
+  });
+});
+
 describe("header limits", () => {
   const good = buildChartFile({ y: fixture("uniform-i32", 300, 2).y, meta: { pad: "xxxxxxxx" } });
   const explicit = buildChartFile(fixture("explicit-f64", 100_000, 3));
@@ -459,7 +559,7 @@ describe("httpSource and a server that answers something else", () => {
 
     // The very first answer, before the size is known: longer than asked.
     serve((from) => (from === 0 ? { range: null, body: bytes.slice(0, 70_000) } : undefined));
-    await expect(view()).rejects.toThrow(/a body of 70000 bytes where 65536 were due/);
+    await expect(view()).rejects.toThrow(/a body of more than 65536 bytes where 65536 were due/);
   });
 
   test("a total length that changes, or a Content-Range that cannot be read, is refused", async () => {
@@ -478,6 +578,352 @@ describe("httpSource and a server that answers something else", () => {
     const size = await source.size();
     const tail = await source.read(size - 100, 5000);
     expect(tail).toEqual(bytes.subarray(size - 100));
+  });
+});
+
+describe("httpSource: one revision of the file, and bounded memory", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const bytes = buildChartFile({ y: fixture("uniform-i32", 400_000, 5).y });
+  const other = buildChartFile({ y: fixture("uniform-i32", 400_000, 6).y });
+  const url = "https://example.test/a.vzc";
+  const viewport = { xMin: 300_000, xMax: 301_000, width: 100 };
+
+  interface Call {
+    range: string | null;
+    ifRange: string | null;
+    /** Body bytes the client pulled from this response. */
+    pulled: number;
+    cancelled: boolean;
+  }
+  type Reply = {
+    status?: number;
+    headers?: Record<string, string>;
+    /** The body: bytes, or a number of zero bytes sent 64 KiB at a time. */
+    body?: Uint8Array | number;
+    cors?: boolean;
+  };
+
+  /**
+   * A range server over `file()`. `reply(call index, from, to)` may replace
+   * parts of the honest answer; `validator` headers go on every response.
+   */
+  function serve(
+    file: () => Uint8Array,
+    validator: () => Record<string, string>,
+    reply: (index: number, from: number, to: number) => Reply | undefined = () => undefined,
+  ): Call[] {
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+        const sent = new Headers(init?.headers);
+        const call: Call = {
+          range: sent.get("Range"),
+          ifRange: sent.get("If-Range"),
+          pulled: 0,
+          cancelled: false,
+        };
+        const index = calls.push(call) - 1;
+        const all = file();
+        const match = /^bytes=(\d+)-(\d+)$/.exec(call.range ?? "")!;
+        const from = Number(match[1]);
+        const to = Math.min(Number(match[2]), all.length - 1);
+        const changed = reply(index, from, to) ?? {};
+        const status = changed.status ?? 206;
+        const whole = status === 200;
+        const content = changed.body ?? (whole ? all : all.slice(from, to + 1));
+        let left = typeof content === "number" ? content : content.length;
+        const stream = new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              if (left === 0) return controller.close();
+              const size = Math.min(left, 65536);
+              const at = (typeof content === "number" ? content : content.length) - left;
+              controller.enqueue(
+                typeof content === "number" ? new Uint8Array(size) : content.slice(at, at + size),
+              );
+              left -= size;
+              call.pulled += size;
+            },
+            cancel() {
+              call.cancelled = true;
+            },
+          },
+          // Nothing is produced until the client reads: `pulled` is what it asked for.
+          { highWaterMark: 0 },
+        );
+        const response = new Response(stream, {
+          status,
+          headers: {
+            ...(whole ? {} : { "Content-Range": `bytes ${from}-${to}/${all.length}` }),
+            ...validator(),
+            ...changed.headers,
+          },
+        });
+        if (changed.cors) Object.defineProperty(response, "type", { value: "cors" });
+        return Promise.resolve(response);
+      }),
+    );
+    return calls;
+  }
+
+  test("a strong ETag is sent back as If-Range; a host that ignores it still works", async () => {
+    const calls = serve(
+      () => bytes,
+      () => ({ ETag: '"rev-1"' }),
+    );
+    const file = await ChartFile.open(httpSource(url));
+    const view = await file.view(viewport);
+    expect(calls.map((c) => c.ifRange)).toEqual([null, '"rev-1"']);
+    const local = await (await open(bytes)).view(viewport);
+    expect(Array.from(view.y)).toEqual(Array.from(local.y));
+  });
+
+  test("Last-Modified serves when there is no ETag; a weak ETag is compared but not sent", async () => {
+    const date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    let calls = serve(
+      () => bytes,
+      () => ({ "Last-Modified": date }),
+    );
+    await (await ChartFile.open(httpSource(url))).view(viewport);
+    expect(calls.map((c) => c.ifRange)).toEqual([null, date]);
+
+    let tag = 'W/"rev-1"';
+    calls = serve(
+      () => bytes,
+      () => ({ ETag: tag, "Last-Modified": date }),
+    );
+    const file = await ChartFile.open(httpSource(url));
+    await file.view(viewport);
+    expect(calls.map((c) => c.ifRange)).toEqual([null, null]);
+    // The same entity, whether the host calls the tag weak or strong.
+    tag = '"rev-1"';
+    await file.view({ xMin: 100_000, xMax: 101_000, width: 100 });
+    tag = 'W/"rev-2"';
+    await expect(file.view({ xMin: 200_000, xMax: 201_000, width: 100 })).rejects.toThrow(
+      /changed while it was open \(ETag was W\/"rev-1", now W\/"rev-2"\); open it again/,
+    );
+  });
+
+  test("cross-origin, If-Range is not sent (it would need a preflight), but revisions are compared", async () => {
+    let tag = '"rev-1"';
+    const calls = serve(
+      () => bytes,
+      () => ({ ETag: tag }),
+      () => ({ cors: true }),
+    );
+    const file = await ChartFile.open(httpSource(url));
+    await file.view(viewport);
+    expect(calls.map((c) => c.ifRange)).toEqual([null, null]);
+    tag = '"rev-2"';
+    await expect(file.view({ xMin: 100_000, xMax: 101_000, width: 100 })).rejects.toThrow(
+      /changed while it was open/,
+    );
+  });
+
+  test("a file replaced by one of the same length is refused, not mixed with cached blocks", async () => {
+    expect(other.length).toBe(bytes.length);
+    let current = bytes;
+    let tag = '"rev-1"';
+    // A host that honours If-Range: the whole new file, status 200.
+    const calls = serve(
+      () => current,
+      () => ({ ETag: tag }),
+      (index) => (index > 0 && tag !== '"rev-1"' ? { status: 200 } : undefined),
+    );
+    const source = httpSource(url);
+    const file = await ChartFile.open(source);
+    await file.view(viewport);
+    current = other;
+    tag = '"rev-2"';
+    const fresh = { xMin: 100_000, xMax: 101_000, width: 100 };
+    await expect(file.view(fresh)).rejects.toThrow(
+      /a\.vzc changed while it was open \(ETag was "rev-1", now "rev-2"\); open it again/,
+    );
+    // The new file was not downloaded to find that out, and is not kept.
+    expect(calls[2]).toMatchObject({ ifRange: '"rev-1"', cancelled: true });
+    expect(calls[2].pulled).toBeLessThanOrEqual(2 * 65536);
+    expect(source.transferred!().wholeFile).toBe(false);
+    // What was read before is still served; nothing new is, until it is reopened.
+    expect((await file.view(viewport)).requests).toBe(0);
+    await expect(file.view(fresh)).rejects.toThrow(/changed while it was open/);
+    const again = await ChartFile.open(httpSource(url));
+    const local = await (await open(other)).view(fresh);
+    expect(Array.from((await again.view(fresh)).y)).toEqual(Array.from(local.y));
+  });
+
+  test("a host that ignores If-Range and serves the new revision as 206 is refused too", async () => {
+    let tag = '"rev-1"';
+    serve(
+      () => bytes,
+      () => ({ ETag: tag }),
+    );
+    const file = await ChartFile.open(httpSource(url));
+    tag = '"rev-2"';
+    await expect(file.view(viewport)).rejects.toThrow(/changed while it was open/);
+  });
+
+  test("a 200 in answer to If-Range that names no revision is a changed file", async () => {
+    serve(
+      () => bytes,
+      () => ({}),
+      (index): Reply =>
+        index === 0 ? { headers: { ETag: '"rev-1"' } } : { status: 200, headers: {} },
+    );
+    const file = await ChartFile.open(httpSource(url));
+    await expect(file.view(viewport)).rejects.toThrow(
+      /ETag was "rev-1", now not sent, and the range request was answered with the whole file/,
+    );
+  });
+
+  test("without a validator nothing is sent and nothing can be compared", async () => {
+    let current = bytes;
+    const calls = serve(
+      () => current,
+      () => ({}),
+    );
+    const file = await ChartFile.open(httpSource(url));
+    await file.view(viewport);
+    current = other;
+    const view = await file.view({ xMin: 100_000, xMax: 101_000, width: 100 });
+    expect(view.mode).toBe("raw");
+    expect(calls.map((c) => c.ifRange)).toEqual([null, null, null]);
+  });
+
+  test("a later 200 of another size is refused; of the same size it becomes the whole file", async () => {
+    // No validators: the size is all there is to go by.
+    let current = bytes;
+    serve(
+      () => current,
+      () => ({}),
+      (index) => (index > 0 ? { status: 200 } : undefined),
+    );
+    let source = httpSource(url);
+    let file = await ChartFile.open(source);
+    current = buildChartFile({ y: fixture("uniform-i32", 400_100, 5).y });
+    await expect(file.view(viewport)).rejects.toThrow(
+      /answered a range request with a whole file of more than \d+ bytes, which had \d+ before \(did it change\?\)/,
+    );
+    expect(source.transferred!().wholeFile).toBe(false);
+
+    // The size given up front: refused before a byte of the body is read.
+    const calls = serve(
+      () => current,
+      () => ({}),
+      (index) =>
+        index > 0
+          ? { status: 200, headers: { "Content-Length": String(current.length) } }
+          : undefined,
+    );
+    current = bytes;
+    source = httpSource(url);
+    file = await ChartFile.open(source);
+    current = buildChartFile({ y: fixture("uniform-i32", 399_000, 5).y });
+    await expect(file.view(viewport)).rejects.toThrow(
+      /whole file of \d+ bytes, which had \d+ before/,
+    );
+    expect(calls[1]).toMatchObject({ pulled: 0, cancelled: true });
+
+    current = bytes;
+    source = httpSource(url);
+    file = await ChartFile.open(source);
+    const view = await file.view(viewport);
+    expect(source.transferred!().wholeFile).toBe(true);
+    expect(view.visiblePoints).toBe(1000);
+  });
+
+  test("a range response is judged by its headers before its body is read", async () => {
+    // Content-Length says more than was asked for: not read at all.
+    let calls = serve(
+      () => bytes,
+      () => ({}),
+      (index) =>
+        index > 0 ? { headers: { "Content-Length": "50000000" }, body: 50_000_000 } : undefined,
+    );
+    let file = await ChartFile.open(httpSource(url));
+    await expect(file.view(viewport)).rejects.toThrow(
+      /a body of 50000000 bytes where \d+ were due/,
+    );
+    expect(calls[1]).toMatchObject({ pulled: 0, cancelled: true });
+
+    // Another range named: not read either.
+    calls = serve(
+      () => bytes,
+      () => ({}),
+      (index, from, to) =>
+        index > 0
+          ? { headers: { "Content-Range": `bytes ${from + 8}-${to + 8}/${bytes.length}` } }
+          : undefined,
+    );
+    file = await ChartFile.open(httpSource(url));
+    await expect(file.view(viewport)).rejects.toThrow(/with Content-Range/);
+    expect(calls[1]).toMatchObject({ pulled: 0, cancelled: true });
+
+    // No Content-Length, and a body that never ends: cut off once it runs over.
+    calls = serve(
+      () => bytes,
+      () => ({}),
+      (index) => (index > 0 ? { body: 50_000_000 } : undefined),
+    );
+    file = await ChartFile.open(httpSource(url));
+    await expect(file.view(viewport)).rejects.toThrow(
+      /a body of more than \d+ bytes where \d+ were due/,
+    );
+    expect(calls[1].cancelled).toBe(true);
+    expect(calls[1].pulled).toBeLessThanOrEqual(4 * 65536);
+  });
+
+  test("the whole-file fallback has a size limit", async () => {
+    const big = 3 * 1024 * 1024;
+    // Content-Length over the limit: refused unread, and the error says why.
+    let calls = serve(
+      () => bytes,
+      () => ({}),
+      () => ({ status: 200, headers: { "Content-Length": String(big) }, body: big }),
+    );
+    await expect(
+      ChartFile.open(httpSource(url, undefined, { maxWholeFileBytes: 1024 * 1024 })),
+    ).rejects.toThrow(
+      /a\.vzc does not support range requests \(it answered with the whole file\) and the file is 3145728 bytes, over maxWholeFileBytes \(1048576\)/,
+    );
+    expect(calls[0]).toMatchObject({ pulled: 0, cancelled: true });
+
+    // No Content-Length (or a false one): read as a stream and cut off at the limit.
+    for (const headers of [{}, { "Content-Length": "1000" }] as Record<string, string>[]) {
+      calls = serve(
+        () => bytes,
+        () => ({}),
+        () => ({ status: 200, headers, body: big }),
+      );
+      await expect(
+        ChartFile.open(httpSource(url, undefined, { maxWholeFileBytes: 1024 * 1024 })),
+      ).rejects.toThrow(/the file is more than 1048576 bytes, over maxWholeFileBytes/);
+      expect(calls[0].cancelled).toBe(true);
+      expect(calls[0].pulled).toBeLessThanOrEqual(1024 * 1024 + 2 * 65536);
+    }
+
+    // Under the limit, at the default (1 GiB) and with no limit: the file is kept.
+    for (const options of [
+      { maxWholeFileBytes: bytes.length },
+      {},
+      { maxWholeFileBytes: Infinity },
+    ]) {
+      serve(
+        () => bytes,
+        () => ({}),
+        () => ({ status: 200 }),
+      );
+      const source = httpSource(url, undefined, options);
+      const file = await ChartFile.open(source);
+      expect((await file.view(viewport)).visiblePoints).toBe(1000);
+      expect(source.transferred!()).toEqual({ wholeFile: true, bytesDownloaded: bytes.length });
+    }
+    for (const bad of [NaN, -1, "big" as unknown as number]) {
+      expect(() => httpSource(url, undefined, { maxWholeFileBytes: bad })).toThrow(
+        /maxWholeFileBytes must be a number >= 0/,
+      );
+    }
   });
 });
 

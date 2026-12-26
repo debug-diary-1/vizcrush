@@ -113,20 +113,22 @@ default behaviour of `TimeSeriesSession`.
 ## Results
 
 Measured on 26 December 2026 on a 4-core x86 cloud machine (Xeon 2.8 GHz,
-15 GB), Node 24.24 and headless Chromium 159. Correctness rows come from the
+15 GB), Node 24.24 and headless Chromium 159; row 3 was retaken later the same
+day on a replacement host (Xeon 2.1 GHz). Correctness rows come from the
 referee's held-out set: five real recordings in four families (two ECG
 recordings, a seismometer channel, market ticks and a cluster-load trace; 65
 million points in all) and 37 generated hard cases. Its files and seeds are
 not in this repository, so those rows cannot be reproduced from it; the
 conformance script and the test suites are the committed checks. The referee
-scored the tree twice, before and after the speed pass on the session index and
-the reader hardening, with identical counts.
+scored the tree three times with identical counts: before the speed pass on the
+session index and the reader hardening, after it, and after the fixes that
+followed code review.
 
 | #   | Result                                                                                                                                                                                                       | Verdict                |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------- |
 | 1   | 0 differing pixels on 6,670 aligned and 4,215 raw viewports of the held-out recordings through the TypeScript reader and 438 through the CLI; 0 on 11,345 viewports of the hard cases                        | met                    |
 | 2   | 0 violations of either direction on 2,530 approximate viewports; 8% of lit pixels differ on ECG and seismic, 14% on ticks, 0.3% on the cluster trace                                                         | met as restated        |
-| 3   | 90× at 10 million visible points and 99× at 20 million in Node; 94× and 86× in Chromium; 58× and 65× on irregular `x` with repeats                                                                           | not met                |
+| 3   | 93× to 101× at 10 million visible points and 106× to 157× at 20 million in Node (five runs); 96× to 98× and 98× to 116× in Chromium (two runs); 57× to 84× on irregular `x` with repeats                     | not met                |
 | 4   | Identical on 1,805 held-out and 1,083 hard-case viewports, including after ring appends; an independent fuzz found no difference on 135,000 views before the speed pass and on 34,000 indexed views after it | met                    |
 | 5   | 291 ms at the median of five opens (worst 317 ms), `results/seismic-1b.json`                                                                                                                                 | met                    |
 | 6   | No missed frame in 777; frame work 2.9 ms at p95, 6.4 ms at worst. The interval itself sits on the 60 Hz clock (16.7 to 16.8 ms), so it cannot be under 16.7 ms                                              | met on frame work      |
@@ -134,7 +136,7 @@ the reader hardening, with identical counts.
 | 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.08 MB for ticks                                                                                                                                     | met for 4-byte uniform |
 | 9   | 20.83% for uniform files; 28.1% for ticks; 7.2% for the cluster trace                                                                                                                                        | met for uniform        |
 | 10  | 128 to 137 million samples per second on the billion-sample file and 118 to 120 million on a 100-million-sample file, one pinned core; 19 to 20 million for 61 million ticks                                 | met for uniform        |
-| 11  | 42 of 42 referee files and 21 of 21 conformance cases byte-identical                                                                                                                                         | met                    |
+| 11  | 42 of 42 referee files and 24 of 24 conformance cases byte-identical                                                                                                                                         | met                    |
 
 The billion-sample file is 116 days of one seismometer channel at 100 Hz
 (`benchmarks/pyramid/datasets/`), 4.83 GB, built in 7.3 to 7.8 s with a peak of 10 MB
@@ -148,17 +150,22 @@ version 1.
 
 Row 3 (`results/session-node.json`, `session-node-irregular.json`,
 `session-browser.json`; 20 million generated points, 2,000 pixels, each call on
-a viewport not asked for before): the index answers in 1.2 ms at 10 million
-visible points and 1.5 ms at 20 million, against 107 ms and 150 ms without it.
-Asked for the same viewport again it takes 0.85 ms (176×). On irregular `x` with
-many repeats it takes 1.9 to 2.3 ms. A fresh column costs about five cache and
-page misses (`x` and `y` at the edge, the index record, `x` at the minimum and
-the maximum), which puts the floor near 1 ms on this machine; going lower needs
-`x` and `y` stored together, a change to the published class. The first
-measurement of this row swung from 35× to 156× because two stray test processes
-were using half the machine; every timing here was retaken after they were
-stopped. The index costs 1.3 bytes per point and makes an append of 10,000
-points take 0.16 ms instead of 0.07 ms.
+a viewport not asked for before). These timings were retaken after review found
+that the benchmark's cache flush read a buffer it had never written, so it
+flushed nothing. By then the build machine had been replaced by another host
+(4-core Xeon 2.1 GHz), so they are not comparable with the first set (90× and
+99× in Node on the 2.8 GHz host) and replace it. In the committed run the index
+answers in 0.77 ms at 10 million visible points and 0.68 ms at 20 million
+after a real flush, against 73 ms and 107 ms without it. The 20-million row
+moves between runs (0.68 to 1.04 ms); asked for the same viewport again
+without a flush it takes 0.5 ms. On irregular `x` with many repeats the index
+takes 1.0 to 1.9 ms. So the bar is met at 20 million points on evenly spaced
+`x`, sits on the line at 10 million, and is missed on irregular `x`. A fresh
+column costs about five cache and page misses (`x` and `y` at the edge, the
+index record, `x` at the minimum and the maximum); going lower needs `x` and
+`y` stored together, a change to the published class. The index costs 1.3
+bytes per point and makes an append of 10,000 points take about twice as long
+(0.11 ms against 0.05 ms in Node).
 
 The file against a scan (`results/file-vs-lttb.json`): opening the
 billion-sample file from disk and answering one exact 2,000-column viewport

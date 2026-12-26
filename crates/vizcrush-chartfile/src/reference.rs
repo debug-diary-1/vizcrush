@@ -174,6 +174,8 @@ pub fn reference_explicit_ladder(xs: &[f64], base: u64) -> Vec<f64> {
         }
     }
     widths.sort_by(|a, b| b.total_cmp(a));
+    // Two widths that round to the same double are one level.
+    widths.dedup();
     widths
 }
 

@@ -8,8 +8,10 @@
 // by construction.
 //
 // Every zoom level the wheel can reach is a ladder step of the file, and every
-// pan moves by whole columns, so the viewport on screen is always one the
-// reader answers exactly. While that answer is on its way the viewer draws
+// pan moves by whole columns, so for an evenly sampled series the viewport on
+// screen is always one the reader answers exactly. A file with its own x
+// values can, below its finest level, get an approximate answer; the badge
+// shows what the reader said. While that answer is on its way the viewer draws
 // what it already holds (the previous answer, resampled, over the whole-series
 // overview) and never waits for the network inside a frame.
 //
@@ -43,6 +45,7 @@ const COLUMN_FIELDS = ["first", "last", "min", "max", "count"];
 const PREFETCH_IDLE_MS = 120;
 const PREFETCH_MAX_BYTES = 300_000;
 const WHEEL_NOTCH = 100;
+const MAX_TICKS = 200;
 const EMPTY_TOP = 0x7fffffff;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const X_UNIT_MS = { s: 1000, sec: 1000, seconds: 1000, ms: 1, us: 1e-3, µs: 1e-3, ns: 1e-6 };
@@ -126,6 +129,43 @@ function niceStep(rough) {
   const power = 10 ** Math.floor(Math.log10(rough));
   const unit = rough / power;
   return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * power;
+}
+
+/**
+ * Axis ticks: the multiples of `step` from the first at or after `low` up to
+ * `high` (`high` itself only when `closed`). Each is `first + i * step`, there
+ * are at most MAX_TICKS, and the list ends when a tick does not come out
+ * larger than the one before: where `step` is below the spacing of the
+ * numbers around `low` (1e16 + 0.5 is 1e16), adding it never gets anywhere.
+ */
+export function tickValues(low, high, step, closed = true) {
+  const ticks = [];
+  if (!(step > 0) || !Number.isFinite(step) || !Number.isFinite(low) || !Number.isFinite(high)) {
+    return ticks;
+  }
+  const first = Math.ceil(low / step) * step;
+  let previous = -Infinity;
+  for (let i = 0; i < MAX_TICKS; i++) {
+    const value = first + i * step;
+    if (closed ? value > high : value >= high) break;
+    if (!(value > previous)) break;
+    ticks.push(value);
+    previous = value;
+  }
+  return ticks;
+}
+
+/**
+ * Why a promise of the viewer was rejected without a failure of its own: the
+ * source it was waiting for was replaced by another `open()` or `generate()`,
+ * or the viewer was destroyed. `ready`, `open()`, `generate()` and
+ * `runTrace()` reject with it; none of them ever settles on another source.
+ */
+export class ViewerSupersededError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ViewerSupersededError";
+  }
 }
 
 function formatTick(value, step) {
@@ -348,7 +388,11 @@ class Viewer {
     this._prefetchTimer = 0;
     this._trace = null;
     this._firstPaintWaiters = [];
+    this._openAbort = null;
+    this._superseded = null;
     this._destroyed = false;
+    // Ends the listeners on the container, which outlives the viewer.
+    this._lifecycle = new AbortController();
     this._scratch = createColumns(1);
     this._exactColumns = createColumns(1);
     this._top = new Int32Array(1);
@@ -367,12 +411,17 @@ class Viewer {
   /**
    * Open a chart file: `{ url }` (HTTP range requests), `{ file }` (a `File` or
    * `Blob`), `{ bytes }` (an `ArrayBuffer` or `Uint8Array`) or `{ chart }` (an
-   * open `ChartFile`). Resolves after its first exact whole-series paint.
+   * open `ChartFile`). Resolves after the first exact whole-series paint of
+   * this source (at once for a file with no points), rejects with the error
+   * that stopped it from opening, and rejects with a `ViewerSupersededError`
+   * when another source is opened or the viewer is destroyed first.
    */
   async open(source) {
-    const sequence = ++this._openSeq;
+    if (this._destroyed) throw new ViewerSupersededError("the viewer was destroyed");
+    const sequence = this._supersede("another source was opened before this one was shown");
     const startedAt = performance.now();
-    this._cancelWork();
+    const abort = new AbortController();
+    this._openAbort = abort;
     this.chart = null;
     this._entered = false;
     this._tiles = [];
@@ -381,34 +430,55 @@ class Viewer {
     this._label = source.label ?? source.file?.name ?? source.url ?? "";
     this._message("Opening…");
     this._invalidate();
+    // Registered before the file is read: a file with no points is ready
+    // during setup. Only this source's paint, failure or replacement settles it.
+    const painted = new Promise((done, fail) => this._firstPaintWaiters.push({ done, fail }));
+    painted.catch(() => {});
     try {
       let chart = source.chart;
       if (!chart) {
+        // The signal ends the requests of this source, the first download
+        // included, when the source is replaced or the viewer destroyed.
         const bytes = source.url
-          ? httpSource(source.url)
+          ? httpSource(source.url, { signal: abort.signal })
           : source.file
             ? blobSource(source.file)
             : source.bytes
               ? bufferSource(source.bytes)
               : null;
         if (!bytes) throw new TypeError("source needs url, file, bytes or chart");
-        chart = await ChartFile.open(bytes, this.options.reader);
+        // Whichever comes first: the file, or this source being replaced. A
+        // read that cannot be cancelled (a local file) is left to finish.
+        const opening = ChartFile.open(bytes, this.options.reader);
+        opening.catch(() => {});
+        chart = await Promise.race([opening, painted]);
       }
-      if (sequence !== this._openSeq || this._destroyed) return;
-      this.chart = chart;
-      this._openedAt = startedAt;
-      this._setup();
+      if (sequence === this._openSeq) {
+        this.chart = chart;
+        this._openedAt = startedAt;
+        this._setup();
+      }
     } catch (error) {
-      if (sequence === this._openSeq) this._fail(error);
-      throw error;
+      // Replaced while it was opening: `painted` holds the reason.
+      if (sequence === this._openSeq) {
+        this._fail(error);
+        throw error;
+      }
     }
-    await new Promise((done, fail) => this._firstPaintWaiters.push({ done, fail }));
+    await painted;
   }
 
-  /** Build a series in the browser with `buildChartFile` and open it. */
+  /**
+   * Build a series in the browser with `buildChartFile` and open it. Settles
+   * as `open()` does.
+   */
   async generate(points = this.options.generatePoints ?? 5_000_000) {
+    if (this._destroyed) throw new ViewerSupersededError("the viewer was destroyed");
+    const sequence = this._supersede("another source was opened before this one was shown");
     this._message(`Generating ${integer.format(points)} points…`);
     await new Promise((done) => setTimeout(done, 30));
+    // Another source was chosen in the meantime: it stays.
+    if (sequence !== this._openSeq) throw this._superseded;
     const startedAt = performance.now();
     const y = new Float32Array(points);
     const random = mulberry32(20261226);
@@ -509,10 +579,17 @@ class Viewer {
     };
   }
 
+  /**
+   * Take the viewer out of its container. Whatever was pending (`ready`, an
+   * `open()`, a `runTrace()`) rejects with a `ViewerSupersededError`, requests
+   * in flight are cancelled and the listeners on the container are removed.
+   */
   destroy() {
+    if (this._destroyed) return;
+    this._supersede("the viewer was destroyed");
     this._destroyed = true;
-    this._openSeq++;
-    this._cancelWork();
+    this.chart = null;
+    this._lifecycle.abort();
     cancelAnimationFrame(this._raf);
     this._observer.disconnect();
     this._themeQuery?.removeEventListener("change", this._onTheme);
@@ -529,7 +606,9 @@ class Viewer {
    * `frames.work[i]` the script time spent inside frame i (interaction plus
    * drawing), `frames.moving[i]` whether an interaction ran in it. A step's
    * `exactMs` is the time from its interaction to the exact paint of its
-   * viewport, or null when a later interaction replaced that viewport first.
+   * viewport. It is null when a later interaction replaced that viewport
+   * first, and when the reader's answer was approximate: that time is in
+   * `approximateMs`, and never counted as time to an exact picture.
    */
   runTrace(seed = 1, steps = 600, options = {}) {
     if (!this.chart) return Promise.reject(new Error("open a file before running a trace"));
@@ -781,28 +860,47 @@ class Viewer {
 
   _bindDrop() {
     const { container } = this;
+    // The container is the page's, not the viewer's: these listeners are
+    // taken off it again in destroy().
+    const lifetime = { signal: this._lifecycle.signal };
     let depth = 0;
     const hasFile = (event) => [...(event.dataTransfer?.types ?? [])].includes("Files");
-    container.addEventListener("dragenter", (event) => {
-      if (!hasFile(event)) return;
-      depth++;
-      container.classList.add("vzc-dropping");
-    });
-    container.addEventListener("dragover", (event) => {
-      if (hasFile(event)) event.preventDefault();
-    });
-    container.addEventListener("dragleave", () => {
-      depth = Math.max(0, depth - 1);
-      if (depth === 0) container.classList.remove("vzc-dropping");
-    });
-    container.addEventListener("drop", (event) => {
-      depth = 0;
-      container.classList.remove("vzc-dropping");
-      const file = event.dataTransfer?.files?.[0];
-      if (!file) return;
-      event.preventDefault();
-      this.open({ file }).catch(() => {});
-    });
+    container.addEventListener(
+      "dragenter",
+      (event) => {
+        if (!hasFile(event)) return;
+        depth++;
+        container.classList.add("vzc-dropping");
+      },
+      lifetime,
+    );
+    container.addEventListener(
+      "dragover",
+      (event) => {
+        if (hasFile(event)) event.preventDefault();
+      },
+      lifetime,
+    );
+    container.addEventListener(
+      "dragleave",
+      () => {
+        depth = Math.max(0, depth - 1);
+        if (depth === 0) container.classList.remove("vzc-dropping");
+      },
+      lifetime,
+    );
+    container.addEventListener(
+      "drop",
+      (event) => {
+        depth = 0;
+        container.classList.remove("vzc-dropping");
+        const file = event.dataTransfer?.files?.[0];
+        if (!file) return;
+        event.preventDefault();
+        this.open({ file }).catch(() => {});
+      },
+      lifetime,
+    );
   }
 
   // ── View state ────────────────────────────────────────────────────────────
@@ -1210,6 +1308,23 @@ class Viewer {
     }
   }
 
+  /**
+   * End what the current source had pending, because another one takes its
+   * place or the viewer goes away: its download, its first-paint waiters and
+   * a trace running on it. Returns the number of the operation that follows.
+   */
+  _supersede(reason) {
+    const sequence = ++this._openSeq;
+    const error = new ViewerSupersededError(reason);
+    this._superseded = error;
+    this._openAbort?.abort(error);
+    this._openAbort = null;
+    for (const waiter of this._firstPaintWaiters.splice(0)) waiter.fail(error);
+    this._trace?.abort(error);
+    this._cancelWork();
+    return sequence;
+  }
+
   _cancelWork() {
     this._inflight?.controller.abort();
     this._inflight = null;
@@ -1490,7 +1605,7 @@ class Viewer {
     context.font = `${Math.round(11 * ratio)}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
     const yStep = niceStep((high - low) / Math.max(2, Math.floor(rows / (56 * ratio))));
     const yTicks = [];
-    for (let v = Math.ceil(low / yStep) * yStep; v <= high; v += yStep) {
+    for (const v of tickValues(low, high, yStep)) {
       const row = Math.round((high - v) * k);
       if (row < 0 || row >= rows) continue;
       yTicks.push([v, row]);
@@ -1546,7 +1661,7 @@ class Viewer {
       ? { exact: hit.exact, mode: hit.mode, points: hit.points }
       : { exact: false, mode: "", points: this._shown.points };
     this._drawOverview();
-    if (hit && this._awaiting === this._key()) this._answered();
+    if (hit && this._awaiting === this._key()) this._answered(hit.exact);
   }
 
   _xTicks(width, ratio) {
@@ -1557,9 +1672,13 @@ class Viewer {
     const time = this._time;
     if (time) {
       const spanMs = width * colX * time.unitMs;
-      const step = TIME_STEPS_MS.find((s) => spanMs / s <= wanted) ?? TIME_STEPS_MS.at(-1);
+      // Past the longest step of the table, whole multiples of it.
+      const longest = TIME_STEPS_MS.at(-1);
+      const step =
+        TIME_STEPS_MS.find((s) => spanMs / s <= wanted) ??
+        longest * niceStep(spanMs / longest / wanted);
       const leftMs = time.epochMs + (this._origin + left) * time.unitMs;
-      for (let t = Math.ceil(leftMs / step) * step; t < leftMs + spanMs; t += step) {
+      for (const t of tickValues(leftMs, leftMs + spanMs, step, false)) {
         const column = Math.round((t - leftMs) / (colX * time.unitMs));
         ticks.push([column, formatTimeTick(t, step)]);
       }
@@ -1567,7 +1686,7 @@ class Viewer {
     }
     const step = niceStep((width * colX) / wanted);
     const leftX = this._origin + left;
-    for (let v = Math.ceil(leftX / step) * step; v < leftX + width * colX; v += step) {
+    for (const v of tickValues(leftX, leftX + width * colX, step, false)) {
       ticks.push([Math.round((v - leftX) / colX), formatTick(v, step)]);
     }
     return ticks;
@@ -1617,8 +1736,12 @@ class Viewer {
     context.fillRect(left + size - line, 0, line, rows);
   }
 
-  /** The exact picture of the awaited window is on the canvas. */
-  _answered() {
+  /**
+   * The reader's picture of the awaited window is on the canvas. It is exact
+   * on every step but the raw steps of a file with its own x values, where a
+   * window that holds too many points comes back approximate.
+   */
+  _answered(exact) {
     const now = performance.now();
     const key = this._awaiting;
     this._awaiting = null;
@@ -1629,12 +1752,13 @@ class Viewer {
       bytes: cost.bytes,
       // Nothing had to be asked for: the columns were already held.
       cached: !cost.asked,
+      exact,
     };
-    this._trace?.exact(key, now, this._last);
+    this._trace?.answered(key, now, this._last);
     const fit = this._fit();
     if (this._firstPaintPending && this._zi === fit.zi && this._k0 === fit.k0) {
       this._firstPaintPending = false;
-      if (this.firstPaintMs === null) this.firstPaintMs = now;
+      if (exact && this.firstPaintMs === null) this.firstPaintMs = now;
       this.openMs = now - this._openedAt;
       for (const waiter of this._firstPaintWaiters.splice(0)) waiter.done();
     }
@@ -1774,6 +1898,8 @@ class Trace {
       this.settles.push({
         afterStep: this.steps.length - 1,
         ms: viewer._awaiting === null ? (this.settling.ms ?? 0) : null,
+        // Whether the picture the gesture settled on is exact.
+        exact: viewer._awaiting === null ? (this.settling.exact ?? viewer._shown.exact) : null,
         timedOut: viewer._awaiting !== null,
       });
       this.settling = null;
@@ -1797,6 +1923,7 @@ class Trace {
       level: viewer._ladder[viewer._zi].level,
       moved: viewer._viewSeq !== before,
       exactMs: null,
+      approximateMs: null,
       fromMemory: null,
       requests: null,
       bytes: null,
@@ -1804,8 +1931,9 @@ class Trace {
       totalBytes: stats.bytesFetched,
     };
     if (viewer._awaiting === null) {
-      // Clamped at an edge: the viewport did not change and is already exact.
-      Object.assign(this.current, { exactMs: 0, fromMemory: true, requests: 0, bytes: 0 });
+      // Clamped at an edge: the viewport did not change and is already drawn.
+      const drawn = viewer._shown.exact ? { exactMs: 0 } : { approximateMs: 0 };
+      Object.assign(this.current, drawn, { fromMemory: true, requests: 0, bytes: 0 });
     }
     this.steps.push(this.current);
     if (this.queue.length === 0) this.settling = { since: now, ms: null };
@@ -1825,16 +1953,23 @@ class Trace {
     this.lastTimestamp = timestamp;
   }
 
-  /** The exact picture for `key` was just painted. */
-  exact(key, now, last) {
+  /**
+   * The reader's picture for `key` was just painted. Only an exact one counts
+   * as time to exact; an approximate one ends the step all the same.
+   */
+  answered(key, now, last) {
     const step = this.current;
-    if (step && step.key === key && step.exactMs === null) {
-      step.exactMs = now - step.at;
+    if (step && step.key === key && step.exactMs === null && step.approximateMs === null) {
+      if (last.exact) step.exactMs = now - step.at;
+      else step.approximateMs = now - step.at;
       step.fromMemory = last.cached;
       step.requests = last.requests;
       step.bytes = last.bytes;
     }
-    if (this.settling && this.settling.ms === null) this.settling.ms = now - this.settling.since;
+    if (this.settling && this.settling.ms === null) {
+      this.settling.ms = now - this.settling.since;
+      this.settling.exact = last.exact;
+    }
   }
 
   /** Queue the next gesture: a run of pans, or a run of zoom steps. */

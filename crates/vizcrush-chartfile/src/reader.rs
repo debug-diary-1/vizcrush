@@ -5,7 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::dtype::Dtype;
 use crate::error::{format_err, invalid, Error, Result};
-use crate::header::{Header, Mode, XInfo, MAGIC, PREAMBLE, VERSION};
+use crate::header::{Header, Mode, XInfo, MAGIC, MAX_HEADER, PREAMBLE, VERSION};
 
 /// Random-access bytes. Implemented for files, byte slices and vectors.
 pub trait Source {
@@ -243,8 +243,6 @@ pub struct Record {
 
 /// Largest `width` a viewport may ask for.
 pub const MAX_WIDTH: u64 = 1 << 24;
-/// Largest header the reader will load.
-const MAX_HEADER: u64 = 64 << 20;
 const CHUNK_BYTES: u64 = 1 << 20;
 
 /// `Math.round`: nearest integer, halves towards positive infinity.
@@ -372,6 +370,7 @@ impl<S: Source> Reader<S> {
         let raw = self.fetch(self.header.y.offset + i0 * size, (i1 - i0) * size)?;
         let mut out = with_room(i1 - i0)?;
         dtype.decode_into(&raw, &mut out);
+        check_finite(&out, i0, "y")?;
         Ok(out)
     }
 
@@ -388,6 +387,7 @@ impl<S: Source> Reader<S> {
                 let raw = self.fetch(offset + i0 * 8, (i1 - i0) * 8)?;
                 let mut out = with_room(i1 - i0)?;
                 Dtype::F64.decode_into(&raw, &mut out);
+                check_finite(&out, i0, "x")?;
                 Ok(out)
             }
         }
@@ -993,6 +993,18 @@ fn with_room<T>(count: u64) -> Result<Vec<T>> {
         return invalid("not enough memory to load that range");
     }
     Ok(out)
+}
+
+/// A stored value that is not finite is damage (§2.3): no writer produces
+/// one. `first` is the index of `values[0]` in its raw column.
+fn check_finite(values: &[f64], first: u64, column: &str) -> Result<()> {
+    match values.iter().position(|v| !v.is_finite()) {
+        None => Ok(()),
+        Some(at) => format_err(format!(
+            "corrupt file: {column}[{}] is not finite",
+            first + at as u64
+        )),
+    }
 }
 
 /// The `y` fields of a level record, in either mode: finite, `min <= max`,

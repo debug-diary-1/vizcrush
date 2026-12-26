@@ -26,16 +26,19 @@
 //   --viewer-dist <dir>    use an existing build of the example
 //   --out <path>           write the results somewhere else
 
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { chromium } from "playwright";
 import { build } from "vite";
 import {
+  coldAlignedViewport,
+  coldRawViewport,
   frameClock,
   frameSummary,
   headerSummary,
   machineInfo,
+  mulberry32,
   parseFlags,
   repositoryRoot,
   summarize,
@@ -144,6 +147,9 @@ async function openPage() {
     };
   });
   if (errors.length > 0) throw new Error(`page error: ${errors[0]}`);
+  if (opened.firstPaintMs === null || !opened.exact) {
+    throw new Error("the whole-series view was not answered exactly, so there is no first paint");
+  }
   if (opened.columns !== flags.columns || opened.canvasWidth !== flags.columns) {
     throw new Error(
       `the canvas has ${opened.canvasWidth} device columns, not ${flags.columns}: check --columns and --dpr`,
@@ -194,6 +200,9 @@ try {
   const traceLog = dataLog();
   const clock = frameClock(trace.idleFrameIntervals);
   const answered = trace.steps.filter((step) => step.exactMs !== null);
+  // Answered, but approximately (a file with its own x values, zoomed in past
+  // its finest level): never counted as time to exact.
+  const approximate = trace.steps.filter((step) => step.approximateMs !== null);
   const fetched = answered.filter((step) => !step.fromMemory && step.requests > 0);
   const traceSummary = {
     seed: trace.seed,
@@ -208,12 +217,17 @@ try {
     // viewport was replaced by the next interaction first have no such time.
     timeToExactMs: summarize(answered.map((step) => step.exactMs)),
     stepsAnswered: answered.length,
-    stepsSuperseded: trace.steps.length - answered.length,
+    stepsAnsweredApproximately: approximate.length,
+    timeToApproximateMs: summarize(approximate.map((step) => step.approximateMs)),
+    stepsSuperseded: trace.steps.length - answered.length - approximate.length,
     stepsAnsweredInTheirOwnFrame: answered.filter((step) => step.exactMs < (clock.periodMs ?? 16.7))
       .length,
     stepsAnsweredFromMemory: answered.filter((step) => step.fromMemory).length,
-    // After the last interaction of each gesture the trace waits for the exact picture.
+    // After the last interaction of each gesture the trace waits for the
+    // reader's picture of the viewport it stopped on: exact, unless counted
+    // in settlesOnApproximate.
     settleMs: summarize(trace.settles.filter((s) => s.ms !== null).map((s) => s.ms)),
+    settlesOnApproximate: trace.settles.filter((s) => s.exact === false).length,
     settlesTimedOut: trace.settles.filter((s) => s.timedOut).length,
     perFetchedStep: {
       requests: summarize(fetched.map((step) => step.requests)),
@@ -239,63 +253,36 @@ try {
   // ── 3. Cold viewports at the measured width ──────────────────────────────
   // Each sample opens the file afresh (a new reader with an empty cache; the
   // browser's HTTP cache is off) and asks for one viewport.
+  // The viewport is chosen here, from the header (and, for a file with its
+  // own x values, from its x column on disk), so the page only asks for it.
+  const header = environment.header;
+  const xColumn = header.mode === "explicit" ? openSync(file, "r") : null;
+  const xValue = Buffer.alloc(8);
+  const xAt = (index) => {
+    readSync(xColumn, xValue, 0, 8, header.x.offset + index * 8);
+    return xValue.readDoubleLE(0);
+  };
+
   async function coldViewport(kind, index) {
+    const random = mulberry32(flags.seed * 1000 + index * 2 + (kind === "raw" ? 1 : 0));
+    const choice =
+      kind === "aligned"
+        ? coldAlignedViewport(header, flags.columns, random)
+        : coldRawViewport(header, flags.columns, random, xAt);
+    if (choice.skipped) return { skipped: choice.skipped };
     server.log.reset();
     const sample = await page.evaluate(
-      async ([url, viewportKind, width, seed]) => {
+      async ([url, viewport]) => {
         const { ChartFile, httpSource } = window.__vzc.chartfile;
-        let state = seed >>> 0;
-        const random = () => {
-          state = (state + 0x6d2b79f5) >>> 0;
-          let t = state;
-          t = Math.imul(t ^ (t >>> 15), t | 1);
-          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-        };
         const openedAt = performance.now();
         const chart = await ChartFile.open(httpSource(url));
         const open = { ...chart.stats, ms: performance.now() - openedAt };
-        const header = chart.header;
-        const uniform = header.mode === "uniform";
-        const span = chart.xMax - chart.xMin;
-        let viewport;
-        let columnWidth;
-        if (viewportKind === "aligned") {
-          // A level whose `width` columns all hold data, chosen at random.
-          const usable = header.levels
-            .map((level, i) => ({ level, i }))
-            .filter(({ level }) => level.records >= width);
-          const pick = usable[Math.floor(random() * usable.length)];
-          const first = Math.floor(random() * (pick.level.records - width + 1));
-          viewport = {
-            xMin: 0,
-            xMax: 1,
-            width,
-            aligned: { level: pick.i, firstBucket: first, bucketsPerColumn: 1 },
-          };
-          columnWidth = pick.level.bucket;
-        } else {
-          // The largest viewport read raw: 64 points per column, off the
-          // bucket grid so that only the raw columns can answer it.
-          const points = 64 * width;
-          if (uniform) {
-            const first = Math.floor(random() * (header.count - points - 2)) + 0.5;
-            const { start, step } = header.x;
-            viewport = { xMin: start + first * step, xMax: start + (first + points) * step, width };
-          } else {
-            const share = Math.min(1, points / header.count) * 0.5;
-            const left = chart.xMin + random() * span * (1 - share);
-            viewport = { xMin: left, xMax: left + span * share, width };
-          }
-          columnWidth = (viewport.xMax - viewport.xMin) / width;
-        }
         const viewedAt = performance.now();
         const answer = await chart.view(viewport);
         return {
           mode: answer.mode,
           exact: answer.exact,
           level: answer.level,
-          columnWidth,
           visiblePoints: answer.visiblePoints,
           requests: answer.requests,
           bytes: answer.bytesFetched,
@@ -307,19 +294,39 @@ try {
           totalBytes: chart.stats.bytesFetched,
         };
       },
-      [dataPath, kind, flags.columns, flags.seed * 1000 + index * 2 + (kind === "raw" ? 1 : 0)],
+      [dataPath, choice.viewport],
     );
+    sample.columnWidth =
+      choice.columnWidth ?? (choice.viewport.xMax - choice.viewport.xMin) / flags.columns;
+    // For a raw viewport: the points the window was cut to hold.
+    if (choice.points !== undefined) sample.pointsExpected = choice.points;
     const log = dataLog();
     sample.serverRequests = log.requests;
     sample.serverBytes = log.bytes;
     return sample;
   }
 
-  function coldSummary(samples) {
+  function coldSummary(taken, mode) {
+    // A file too small for this viewport has no such measurement: say why.
+    const skipped = taken.find((sample) => sample.skipped);
+    if (skipped) return { samples: 0, skipped: skipped.skipped };
+    const samples = taken;
     return {
       samples: samples.length,
       modes: [...new Set(samples.map((sample) => sample.mode))],
+      // Whether every sample is the measurement its name says: answered in
+      // this mode, exactly, and (raw) holding the points its window was cut for.
+      asDescribed: samples.every(
+        (sample) =>
+          sample.mode === mode &&
+          sample.exact &&
+          (sample.pointsExpected === undefined || sample.visiblePoints === sample.pointsExpected),
+      ),
       allExact: samples.every((sample) => sample.exact),
+      visiblePoints: summarize(
+        samples.map((sample) => sample.visiblePoints),
+        0,
+      ),
       // The viewport alone, after the file is open.
       requests: summarize(
         samples.map((sample) => sample.requests),
@@ -361,6 +368,7 @@ try {
   const coldRaw = [];
   for (let i = 0; i < flags.cold; i++) coldAligned.push(await coldViewport("aligned", i));
   for (let i = 0; i < flags.cold; i++) coldRaw.push(await coldViewport("raw", i));
+  if (xColumn !== null) closeSync(xColumn);
 
   const paint = summarize(opens.map((open) => open.firstPaintMs));
   const results = {
@@ -414,8 +422,8 @@ try {
       })),
     },
     trace: traceSummary,
-    coldAligned: coldSummary(coldAligned),
-    coldRaw: coldSummary(coldRaw),
+    coldAligned: coldSummary(coldAligned, "aligned"),
+    coldRaw: coldSummary(coldRaw, "raw"),
     raw: {
       frameIntervalsMs: trace.frames.interval.map((value) => Number(value.toFixed(2))),
       frameWorkMs: trace.frames.work.map((value) => Number(value.toFixed(2))),
@@ -423,6 +431,9 @@ try {
       idleFrameIntervalsMs: trace.idleFrameIntervals.map((value) => Number(value.toFixed(2))),
       stepExactMs: trace.steps.map((step) =>
         step.exactMs === null ? null : Number(step.exactMs.toFixed(2)),
+      ),
+      stepApproximateMs: trace.steps.map((step) =>
+        step.approximateMs === null ? null : Number(step.approximateMs.toFixed(2)),
       ),
       stepLevel: trace.steps.map((step) => step.level),
       stepBytes: trace.steps.map((step) => step.bytes),
@@ -466,7 +477,9 @@ try {
   ]) {
     line(
       label,
-      `${cold.requests.max} req / ${(cold.bytes.max / 1000).toFixed(1)} KB max; with open ${cold.requestsWithOpen.max} req / ${(cold.bytesWithOpen.max / 1000).toFixed(1)} KB`,
+      cold.skipped
+        ? `not measured: ${cold.skipped}`
+        : `${cold.requests.max} req / ${(cold.bytes.max / 1000).toFixed(1)} KB max; with open ${cold.requestsWithOpen.max} req / ${(cold.bytesWithOpen.max / 1000).toFixed(1)} KB${cold.asDescribed ? "" : " (NOT as described: see the samples)"}`,
     );
   }
   console.log(`wrote ${out}`);

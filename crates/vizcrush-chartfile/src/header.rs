@@ -14,6 +14,9 @@ pub const DIR_STRIDE: u64 = 512;
 pub const MAX_SAFE: u64 = 1 << 53;
 /// Bytes before the header JSON (magic, version, header length).
 pub const PREAMBLE: u64 = 16;
+/// Longest header in bytes (§2.3): a writer refuses to produce a longer one
+/// and a reader refuses to load one.
+pub const MAX_HEADER: u64 = 64 << 20;
 
 /// How `x` is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

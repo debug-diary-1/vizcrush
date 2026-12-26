@@ -453,6 +453,8 @@ fn verify_explicit_levels<S: Source>(
                 }
             }
             expected.sort_by(|a, b| b.total_cmp(a));
+            // Two widths that round to the same double are one level.
+            expected.dedup();
         }
         let stored: Vec<f64> = header.levels.iter().map(|l| l.bucket).collect();
         let matches = stored.len() == expected.len()

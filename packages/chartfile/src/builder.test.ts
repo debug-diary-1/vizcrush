@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "vitest";
-import { buildChartFile, type ChartFileHeader } from "./index.js";
+import { bufferSource, buildChartFile, ChartFile, type ChartFileHeader } from "./index.js";
 import { fixture, mulberry32 } from "./fixture.js";
 
 const LADDER_EDGES = [0, 1, 2, 63, 64, 65, 95, 96, 97, 127, 128, 129, 192, 193, 1000, 100003];
@@ -312,7 +312,12 @@ function buckets(
   return out;
 }
 
-/** Spec 2.3, literally: every `c_p`, then the smallest `p` that reaches the last one that fits. */
+/**
+ * Spec 2.3, literally: `P` is the largest `p` in 1…52 such that every `c_q`,
+ * `q <= p`, fits (the first `p` that does not fit, or whose width rounds to
+ * zero, ends the search); `D0 = span / 2^p` for the smallest `p` with
+ * `c_p = c_P`. No shortcut: every `p` is counted.
+ */
 function expectedD0(
   x: Float64Array,
   origin: number,
@@ -321,15 +326,25 @@ function expectedD0(
 ): number | undefined {
   const counts: number[] = [];
   for (let p = 1; p <= 52 && span > 0; p++) {
-    counts[p] = buckets(x, origin, span / 2 ** p).length;
-    // c_p only grows, and cannot pass the number of points: keep big inputs fast.
-    if (counts[p] > limit || counts[p] === x.length) break;
+    const d = span / 2 ** p;
+    if (!(d > 0)) break;
+    const c = buckets(x, origin, d).length;
+    if (c > limit) break;
+    counts.push(c);
   }
-  let largest = 0;
-  for (let p = 1; p < counts.length; p++) if (counts[p] <= limit) largest = p;
-  if (largest === 0) return undefined;
-  const smallest = counts.findIndex((c) => c === counts[largest]);
-  return span / 2 ** smallest;
+  if (counts.length === 0) return undefined;
+  return span / 2 ** (counts.indexOf(counts[counts.length - 1]) + 1);
+}
+
+/** The default ladder for `D0`: every width with two non-empty buckets, each once, coarsest first. */
+function expectedWidths(x: Float64Array, d0: number | undefined): number[] {
+  const widths = new Set<number>();
+  if (d0 !== undefined) {
+    for (const finest of [d0, 1.5 * d0]) {
+      for (let d = finest; buckets(x, x[0], d).length >= 2; d *= 2) widths.add(d);
+    }
+  }
+  return [...widths].sort((a, b) => b - a);
 }
 
 describe("buildChartFile, explicit", () => {
@@ -373,15 +388,7 @@ describe("buildChartFile, explicit", () => {
         const origin = n ? x[0] : 0;
         const span = n ? x[n - 1] - x[0] : 0;
         const d0 = expectedD0(x, origin, span, Math.ceil(n / 64));
-        const widths: number[] = [];
-        if (d0 !== undefined) {
-          for (let j = 0; j < 60; j++) {
-            for (const d of [d0 * 2 ** j, 1.5 * d0 * 2 ** j]) {
-              if (buckets(x, origin, d).length >= 2) widths.push(d);
-            }
-          }
-        }
-        widths.sort((a, b) => b - a);
+        const widths = expectedWidths(x, d0);
         expect(header.levels.map((l) => l.bucket)).toEqual(widths);
         if (n >= 129) expect(widths.length).toBeGreaterThan(2);
 
@@ -462,6 +469,111 @@ describe("buildChartFile, explicit", () => {
     const finest = header.levels[header.levels.length - 1];
     expect(finest.records).toBeLessThanOrEqual(1024);
     expect(finest.records).toBeGreaterThan(512);
+  });
+});
+
+describe("explicit ladder where the doubles run out", () => {
+  const M = Number.MIN_VALUE;
+  const levelsOf = (x: Float64Array, base?: number): number[] => {
+    const bytes = buildChartFile({ x, y: Float64Array.from(x, (_, i) => i % 7), base });
+    const { header } = parse(bytes);
+    for (let i = 1; i < header.levels.length; i++) {
+      expect(header.levels[i].bucket).toBeLessThan(header.levels[i - 1].bucket);
+    }
+    return header.levels.map((l) => l.bucket / M);
+  };
+
+  test("two widths that round to the same double are one level", () => {
+    // D0 = MIN_VALUE: 1.5 * D0 and 2 * D0 are both 2 * MIN_VALUE.
+    const x = new Float64Array(128);
+    x[127] = 2 * M;
+    expect(1.5 * M).toBe(2 * M);
+    expect(levelsOf(x)).toEqual([2, 1]);
+    const { header } = parse(buildChartFile({ x, y: new Float64Array(128) }));
+    expect(header.levels.map((l) => l.records)).toEqual([2, 2]);
+  });
+
+  test("the search ends at the first p that does not fit, even if a later one would", () => {
+    // Widths 6, 3, 2 (1.5 rounded to even), 1 times MIN_VALUE hold 3, 5, 4, 6
+    // buckets; the limit is 4. p = 2 fails, so P = 1 and D0 = 6 * MIN_VALUE,
+    // not the 2 * MIN_VALUE of p = 3.
+    const values = [0, 2, 3, 8, 9, 12];
+    const x = Float64Array.from(
+      { length: 256 },
+      (_, i) => values[Math.min(5, Math.floor(i / 43))] * M,
+    );
+    const counts = [1, 2, 3, 4].map((p) => buckets(x, 0, (12 * M) / 2 ** p).length);
+    expect(counts).toEqual([3, 5, 4, 6]);
+    expect(expectedD0(x, 0, 12 * M, 4)).toBe(6 * M);
+    expect(levelsOf(x)).toEqual([12, 9, 6]);
+    // With room for five buckets p = 1, 2, 3 fit (3, 5, 4). c_P is 4, and the
+    // smallest p that has it is 3 itself: D0 is 2 * MIN_VALUE, not the width
+    // where the count was largest.
+    expect(expectedD0(x, 0, 12 * M, 5)).toBe(2 * M);
+    expect(levelsOf(x, 60)).toEqual(expectedWidths(x, 2 * M).map((d) => d / M));
+    expect(levelsOf(x, 60).at(-1)).toBe(2);
+  });
+
+  test("a width that rounds to zero ends the search", () => {
+    // span = MIN_VALUE: span / 2 is zero, so no p exists and there are no levels.
+    const x = new Float64Array(200);
+    x.fill(M, 100);
+    expect(levelsOf(x)).toEqual([]);
+  });
+
+  test("random subnormal series: the ladder is the literal rule's, every p counted", () => {
+    const next = mulberry32(77);
+    let unusual = 0;
+    for (let round = 0; round < 1500; round++) {
+      const n = 2 + (next() % 300);
+      const top = 1 + (next() % 40);
+      const base = [2, 4, 16, 64][next() % 4];
+      // A few distinct x, or many: sparse sets are where a rounded width
+      // merges buckets that a wider one kept apart.
+      const pool = Array.from(
+        { length: 2 + (next() % (round % 2 ? 7 : 40)) },
+        () => next() % (top + 1),
+      );
+      const raw = Array.from({ length: n }, () => pool[next() % pool.length]).sort((a, b) => a - b);
+      const x = Float64Array.from(raw, (v) => v * M);
+      const span = x[n - 1] - x[0];
+      const d0 = expectedD0(x, x[0], span, Math.ceil(n / base));
+      expect(levelsOf(x, base), `round ${round}`).toEqual(expectedWidths(x, d0).map((d) => d / M));
+      // How often rounding makes c_p fall: the cases a shortcut would get wrong.
+      const counts: number[] = [];
+      for (let p = 1; span / 2 ** p > 0; p++) counts.push(buckets(x, x[0], span / 2 ** p).length);
+      if (counts.some((c, i) => i > 0 && c < counts[i - 1])) unusual++;
+    }
+    expect(unusual).toBeGreaterThan(10);
+  });
+
+  test("a header over 64 MiB is refused; one of exactly 64 MiB is written and opens", async () => {
+    const y = Int16Array.of(1, 2, 3);
+    const limit = 64 * 1024 * 1024;
+    // Refused from the lengths alone, before anything is built.
+    expect(() => buildChartFile({ y, meta: { pad: "x".repeat(limit + 1) } })).toThrow(
+      /header would be \d+ bytes or more, over the 64 MiB limit/,
+    );
+    expect(() =>
+      buildChartFile({ y, meta: { a: "x".repeat(limit / 2), b: "y".repeat(limit / 2 + 1) } }),
+    ).toThrow(RangeError);
+    // The header is the small one plus the padding, and its one offset grows
+    // from 3 digits to 8.
+    const small = parse(buildChartFile({ y, meta: { pad: "" } }));
+    expect(String(small.header.y.offset).length).toBe(3);
+    const fit = limit - small.text.length - 5;
+    const bytes = buildChartFile({ y, meta: { pad: "x".repeat(fit) } });
+    expect(new DataView(bytes.buffer).getUint32(12, true)).toBe(limit);
+    expect(bytes.length).toBe(16 + limit + 6);
+    const file = await ChartFile.open(bufferSource(bytes));
+    expect(file.header.meta?.pad.length).toBe(fit);
+    expect((await file.view({ xMin: 0, xMax: 3, width: 3 })).columns.first).toEqual(
+      Float64Array.of(1, 2, 3),
+    );
+    // One more character, with every part of meta under the limit by itself.
+    expect(() => buildChartFile({ y, meta: { pad: "x".repeat(fit + 1) } })).toThrow(
+      /header would be 67108865 bytes or more, over the 64 MiB limit/,
+    );
   });
 });
 

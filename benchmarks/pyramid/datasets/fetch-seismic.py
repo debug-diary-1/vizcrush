@@ -127,6 +127,16 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def recorded(json_path, file_name):
+    """True if the metadata file lists file_name with its hash."""
+    try:
+        with open(json_path) as f:
+            files = json.load(f)["files"]
+        return any(entry["file"] == file_name and entry["sha256"] for entry in files)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def copy_prefix(src, dst, nbytes):
     with open(src, "rb") as a, open(dst + ".partial", "wb") as b:
         left = nbytes
@@ -164,9 +174,18 @@ def main():
     final = os.path.join(args.out, name[args.samples])
     partial = final + ".partial"
     state_path = os.path.join(args.out, "seismic.state.json")
-    if os.path.exists(final) and not os.path.exists(partial):
-        print(f"{final} already exists; nothing to do")
-        return
+    json_path = os.path.join(args.out, "seismic.json")
+    # The final name without a .partial means the samples are all there. The run is only over
+    # once seismic.json records the file, though: a run stopped in between is finished below.
+    renamed = os.path.exists(final) and not os.path.exists(partial)
+    if renamed and not os.path.exists(state_path):
+        if recorded(json_path, name[args.samples]):
+            print(f"{final} already exists; nothing to do")
+            return
+        raise SystemExit(
+            f"{final} exists, but {json_path} does not record it and there is no {state_path} "
+            "to finish it from; remove the file to fetch it again"
+        )
 
     request = {
         "samples": args.samples,
@@ -191,16 +210,21 @@ def main():
         "sources": [],
         "done": {},  # samples -> {min, max} at the moment a prefix completed
     }
-    if os.path.exists(state_path) and os.path.exists(partial):
+    if os.path.exists(state_path) and (renamed or os.path.exists(partial)):
         with open(state_path) as f:
             saved = json.load(f)
         if saved["request"] != request:
             raise SystemExit(f"{state_path} belongs to a different request; remove it and {partial} to start over")
         state = saved
         print(f"resuming at sample {state['cursor']:,}, day {state['nextDay']}")
-    out = open(partial, "r+b" if os.path.exists(partial) else "w+b")
-    out.truncate(state["cursor"] * 4)  # drop anything written after the last saved state
-    out.seek(state["cursor"] * 4)
+    out = None
+    if renamed:  # stopped after the rename, before the metadata: nothing left to fetch
+        if state["cursor"] != args.samples:
+            raise SystemExit(f"{state_path} does not match {final}; remove both to start over")
+    else:
+        out = open(partial, "r+b" if os.path.exists(partial) else "w+b")
+        out.truncate(state["cursor"] * 4)  # drop anything written after the last saved state
+        out.seek(state["cursor"] * 4)
 
     def emit(values):
         """Append values (int32 array), stopping at the target; note finished prefixes."""
@@ -227,7 +251,7 @@ def main():
         t0 = state["t0ns"]
         files = []
         for n in sizes:
-            if str(n) not in state["done"]:
+            if str(n) not in state.get("sha256", {}):  # not yet under its final name
                 continue
             filled = sum(max(0, min(start + length, n) - start) for start, length in state["gaps"] if start < n)
             dropped = sum(length for start, length in state["overlaps"] if start < n)
@@ -244,7 +268,7 @@ def main():
                     "samplesFilledByHold": filled,
                     "overlaps": sum(1 for start, _ in state["overlaps"] if start < n),
                     "overlapSamplesDropped": dropped,
-                    "sha256": state.get("sha256", {}).get(str(n)),
+                    "sha256": state["sha256"][str(n)],
                 }
             )
         start = dt.datetime.fromtimestamp(t0 // 10**9, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
@@ -279,6 +303,17 @@ def main():
             "citation": CITATION,
         }
 
+    def publish_prefixes():
+        """Give every finished prefix its own file, hash and entry in seismic.json. Safe to repeat."""
+        for n in sizes[:-1]:
+            if str(n) in state["done"] and str(n) not in state.get("sha256", {}):
+                target = os.path.join(args.out, name[n])
+                copy_prefix(partial if os.path.exists(partial) else final, target, n * 4)
+                state.setdefault("sha256", {})[str(n)] = sha256_of(target)
+                write_json(state_path, state)
+                write_json(json_path, describe())
+                print(f"wrote {target}", flush=True)
+
     max_gap = int(args.max_gap_seconds * 1e9 / STEP_NS)
     day = dt.date.fromisoformat(state["nextDay"])
     while state["cursor"] < args.samples:
@@ -293,6 +328,8 @@ def main():
             stream = obspy.read(io.BytesIO(body), format="MSEED")
             stream.sort(["starttime"])
             for tr in stream:
+                if state["cursor"] >= args.samples:
+                    break  # the request is complete: later traces, and gaps before them, are not ours
                 if tr.stats.sampling_rate != 1e9 / STEP_NS or tr.data.dtype != np.int32:
                     raise SystemExit(f"{key}: expected 100 Hz int32, got {tr.stats.sampling_rate} Hz {tr.data.dtype}")
                 start_ns = tr.stats.starttime.ns
@@ -324,22 +361,18 @@ def main():
         os.fsync(out.fileno())
         write_json(state_path, state)
         print(f"{key}  {state['cursor']:>13,} / {args.samples:,} samples", flush=True)
-        # Finished prefixes become files of their own as soon as the stream passes them.
-        for n in sizes[:-1]:
-            target = os.path.join(args.out, name[n])
-            if str(n) in state["done"] and not os.path.exists(target):
-                copy_prefix(partial, target, n * 4)
-                state.setdefault("sha256", {})[str(n)] = sha256_of(target)
-                write_json(state_path, state)
-                write_json(os.path.join(args.out, "seismic.json"), describe())
-                print(f"wrote {target}", flush=True)
+        publish_prefixes()  # a finished prefix becomes a file as soon as the stream passes it
 
-    out.close()
-    if os.path.getsize(partial) != args.samples * 4:
-        raise SystemExit(f"{partial} has the wrong size")
-    os.replace(partial, final)
+    # Every step from here can be repeated, so a run stopped anywhere below finishes on a restart.
+    # The state file goes last: while it exists, the metadata is not complete.
+    publish_prefixes()
+    if out is not None:
+        out.close()
+        if os.path.getsize(partial) != args.samples * 4:
+            raise SystemExit(f"{partial} has the wrong size")
+        os.replace(partial, final)
     state.setdefault("sha256", {})[str(args.samples)] = sha256_of(final)
-    write_json(os.path.join(args.out, "seismic.json"), describe())
+    write_json(json_path, describe())
     os.remove(state_path)
     print(f"wrote {final}")
 

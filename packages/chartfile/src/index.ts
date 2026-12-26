@@ -13,4 +13,10 @@ export {
   type ViewOptions,
   type Viewport,
 } from "./reader.js";
-export { blobSource, bufferSource, httpSource, type ByteSource } from "./source.js";
+export {
+  blobSource,
+  bufferSource,
+  httpSource,
+  type ByteSource,
+  type HttpSourceOptions,
+} from "./source.js";

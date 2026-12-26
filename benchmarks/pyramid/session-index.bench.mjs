@@ -86,7 +86,13 @@ function summary(samples) {
   };
 }
 
+// Every page of the buffer is written once, here, outside any timed call. A
+// typed array that was never written is backed by one shared page of zeros on
+// Linux, and reading it would pass over 4 KiB of memory again and again
+// instead of pushing 96 MiB through the caches.
+const FLUSH_PAGE_VALUES = 4096 / 8;
 const flushBuffer = new Float64Array(CACHE_FLUSH_BYTES / 8);
+for (let index = 0; index < flushBuffer.length; index += FLUSH_PAGE_VALUES) flushBuffer[index] = 1;
 let flushed = 0;
 function flushCaches() {
   let sum = 0;

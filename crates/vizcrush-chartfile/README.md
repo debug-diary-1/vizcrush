@@ -49,10 +49,21 @@ vzc fixture --kind uniform-i32 --count 1000000 --seed 7 --out-prefix /tmp/fx
 
 - `build` options: `--dtype i16|i32|f32|f64` (CSV default `f64`), `--base 64`
   (ladder base: an even integer from 2 to 2^20, in both modes),
-  `--meta key=value` (repeatable, written in the order given; duplicate keys and array-index keys such as `"0"` are
-  refused), `--temp-dir` (where large levels spill; defaults to the output's
-  directory). It prints rows per second and the sizes to stderr. `y` must be
-  finite; `x` must be finite and must not decrease.
+  `--meta key=value` (repeatable, written in the order given; duplicate keys
+  and array-index keys such as `"0"` are refused, and so is metadata that
+  would make the header longer than 64 MiB), `--temp-dir` (where large levels
+  spill; defaults to the output's directory). It prints rows per second and
+  the sizes to stderr. `y` must be finite; `x` must be finite and must not
+  decrease.
+- `build` writes the chart to a new file next to the output and renames it
+  into place when it is complete: a build that fails leaves an existing
+  output as it was. (An output that is a symbolic link, a device or a pipe is
+  written in place.) An output that is one of the inputs, by any name or
+  link, is refused.
+- Temporary files (spilled levels, the columns of a CSV) go in a directory
+  made for the build under `--temp-dir`, private to the user (mode 0700,
+  files 0600, created exclusively) and removed when the build ends, whether
+  it succeeded or not.
 - `snap` prints
   `{"xMin":…,"xMax":…,"width":…,"aligned":{"level":i,"firstBucket":k0,"bucketsPerColumn":1}}`
   where `level` indexes the header's `levels` (0 is the coarsest).

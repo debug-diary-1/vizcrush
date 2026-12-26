@@ -1,5 +1,6 @@
 //! `vzc`: build, inspect, query and verify `.vzc` chart files.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::time::Instant;
 use vizcrush_chartfile::csv::{csv_to_columns, CsvOptions};
 use vizcrush_chartfile::fixture::{write_fixture, FixtureKind};
 use vizcrush_chartfile::json::{write_number, write_string};
+use vizcrush_chartfile::scratch::PrivateDir;
 use vizcrush_chartfile::verify::{verify, VerifyOptions};
 use vizcrush_chartfile::{
     build_explicit, build_uniform, Aligned, BuildOptions, BuildSummary, Dtype, Error, Reader,
@@ -247,13 +249,126 @@ fn dtype_option(args: &Args, default: Option<Dtype>) -> Result<Dtype, Failure> {
     }
 }
 
-/// Temporary raw columns written from a CSV, removed on drop.
-struct Scratch(Vec<PathBuf>);
+/// Canonical form of a path whose last component may not exist yet.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    if let Ok(full) = fs::canonicalize(path) {
+        return Some(full);
+    }
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Some(fs::canonicalize(parent).ok()?.join(name))
+}
 
-impl Drop for Scratch {
+/// Whether two paths name the same file: the same canonical path, or (on
+/// Unix) the same inode of the same device, which also catches hard links.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    match (resolved(a), resolved(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Writing the chart over one of its own inputs would destroy the input
+/// before it is read: refuse, before anything is opened for writing.
+fn refuse_overwriting_input(out: &Path, option: &str, input: &Path) -> Result<(), Failure> {
+    if same_file(out, input) {
+        return usage(format!(
+            "the output {} is the {option} input; choose another output file",
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The chart being written. It goes to a new file next to its destination
+/// and is renamed into place once complete, so a failed build neither
+/// leaves half a chart behind nor damages a file that was already there.
+/// A destination that exists and is not a regular file (a device, a pipe,
+/// a symbolic link) is written in place instead, as is one in a directory
+/// that does not allow creating files.
+struct Output {
+    file: File,
+    temp: Option<PathBuf>,
+    dest: PathBuf,
+}
+
+impl Output {
+    fn create(dest: &Path) -> Result<Output, Failure> {
+        let cannot = |e: io::Error| Failure::Run(format!("cannot create {}: {e}", dest.display()));
+        let in_place =
+            matches!(fs::symlink_metadata(dest), Ok(meta) if !meta.file_type().is_file());
+        if let (false, Some(name)) = (in_place, dest.file_name()) {
+            let dir = match dest.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            for attempt in 0..64 {
+                let mut temp_name = OsString::from(".");
+                temp_name.push(name);
+                temp_name.push(format!(".tmp-{}-{attempt}", std::process::id()));
+                let temp = dir.join(temp_name);
+                // create_new: never an existing file, never through a link.
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp)
+                {
+                    Ok(file) => {
+                        // Replacing a file keeps its permissions.
+                        if let Ok(existing) = fs::metadata(dest) {
+                            let _ = fs::set_permissions(&temp, existing.permissions());
+                        }
+                        return Ok(Output {
+                            file,
+                            temp: Some(temp),
+                            dest: dest.to_path_buf(),
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
+                    Err(e) => return Err(cannot(e)),
+                }
+            }
+        }
+        Ok(Output {
+            file: File::create(dest).map_err(cannot)?,
+            temp: None,
+            dest: dest.to_path_buf(),
+        })
+    }
+
+    /// The chart is complete: put it in place.
+    fn commit(mut self) -> Result<(), Failure> {
+        if let Some(temp) = self.temp.take() {
+            if let Err(e) = fs::rename(&temp, &self.dest) {
+                let _ = fs::remove_file(&temp);
+                return Err(Failure::Run(format!(
+                    "cannot move the finished chart to {}: {e}",
+                    self.dest.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Output {
     fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = fs::remove_file(path);
+        // Not committed: the build failed, so the partial file goes.
+        if let Some(temp) = self.temp.take() {
+            let _ = fs::remove_file(temp);
         }
     }
 }
@@ -313,7 +428,9 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
         _ => return usage("--start and --step go together"),
     };
 
-    let mut scratch = Scratch(Vec::new());
+    // Columns converted from a CSV live in a private directory, removed
+    // when this function returns, however it returns.
+    let mut scratch: Option<PrivateDir> = None;
     let (y_path, x_path, dtype) = if let Some(csv_path) = args.get("--csv")? {
         if args.has("--y") || args.has("--x") {
             return usage("--csv cannot be combined with --y or --x");
@@ -330,16 +447,23 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
             has_header: args.has("--has-header"),
             dtype,
         };
-        let stem = format!(".vzc-csv-{}", std::process::id());
-        let y_tmp = temp_dir.join(format!("{stem}.y"));
-        let x_tmp = temp_dir.join(format!("{stem}.x"));
-        scratch.0.push(y_tmp.clone());
-        scratch.0.push(x_tmp.clone());
+        refuse_overwriting_input(&out_path, "--csv", Path::new(csv_path))?;
         let input = BufReader::new(open_input(csv_path)?);
-        let mut y_out = BufWriter::new(File::create(&y_tmp)?);
-        let mut x_out = BufWriter::new(File::create(&x_tmp)?);
+        let dir = PrivateDir::create(&temp_dir, "csv").map_err(|e| {
+            Failure::Run(format!(
+                "cannot create a scratch directory in {}: {e}",
+                temp_dir.display()
+            ))
+        })?;
+        let y_tmp = dir.path().join("y.raw");
+        let x_tmp = dir.path().join("x.raw");
+        let mut y_out = BufWriter::new(dir.create_file("y.raw")?);
+        let mut x_out = BufWriter::new(dir.create_file("x.raw")?);
+        scratch = Some(dir);
         csv_to_columns(input, &csv_options, &mut x_out, &mut y_out)
             .map_err(|e| Failure::Run(format!("{csv_path}: {e}")))?;
+        y_out.flush()?;
+        x_out.flush()?;
         drop(y_out);
         drop(x_out);
         (y_tmp, x_col.map(|_| x_tmp), dtype)
@@ -358,33 +482,31 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
         if x_path.is_some() == uniform.is_some() {
             return usage("give either --x (explicit x) or --start and --step (uniform x)");
         }
+        refuse_overwriting_input(&out_path, "--y", &y_path)?;
+        if let Some(x_path) = &x_path {
+            refuse_overwriting_input(&out_path, "--x", x_path)?;
+        }
         (y_path, x_path, dtype)
     };
 
     let began = Instant::now();
     let mut y_file = open_input(&y_path.to_string_lossy())?;
-    let mut out = File::create(&out_path)
-        .map_err(|e| Failure::Run(format!("cannot create {}: {e}", out_path.display())))?;
-    let result = match (&x_path, uniform) {
-        (Some(x_path), _) => {
-            let mut x_file = open_input(&x_path.to_string_lossy())?;
-            build_explicit(&mut x_file, &mut y_file, dtype, &options, &mut out)
-        }
+    let mut x_file = match &x_path {
+        Some(x_path) => Some(open_input(&x_path.to_string_lossy())?),
+        None => None,
+    };
+    let mut out = Output::create(&out_path)?;
+    let summary = match (&mut x_file, uniform) {
+        (Some(x_file), _) => build_explicit(x_file, &mut y_file, dtype, &options, &mut out.file)?,
         (None, Some((start, step))) => {
-            build_uniform(&mut y_file, dtype, start, step, &options, &mut out)
+            build_uniform(&mut y_file, dtype, start, step, &options, &mut out.file)?
         }
         (None, None) => {
             return usage("give either --x (explicit x) or --start and --step (uniform x)")
         }
     };
-    drop(out);
-    let summary = match result {
-        Ok(summary) => summary,
-        Err(e) => {
-            let _ = fs::remove_file(&out_path);
-            return Err(e.into());
-        }
-    };
+    out.commit()?;
+    drop(scratch);
     report_build(&summary, &out_path, began.elapsed().as_secs_f64());
     Ok(())
 }

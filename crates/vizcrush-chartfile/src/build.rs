@@ -12,7 +12,7 @@
 //! Finished records go to a per-level buffer that spills to a temporary file
 //! once it grows, so resident memory does not depend on the input size.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -20,8 +20,9 @@ use crate::dtype::{Dtype, Sample};
 use crate::error::{invalid, Error, Result};
 use crate::header::{
     align8, record_bytes, DirInfo, Header, LevelInfo, Mode, XInfo, YInfo, DIR_STRIDE, MAGIC,
-    MAX_SAFE, VERSION,
+    MAX_HEADER, MAX_SAFE, VERSION,
 };
+use crate::scratch::PrivateDir;
 
 /// Builder settings.
 #[derive(Clone, Debug)]
@@ -66,62 +67,38 @@ pub const MAX_BASE: u64 = 1 << 20;
 // Spill storage
 // ---------------------------------------------------------------------------
 
-/// Lazily created private directory for spill files, removed on drop.
+/// Private directory for spill files, created when the first level
+/// outgrows memory and removed on drop, on success and on error alike.
 struct SpillDir {
-    root: PathBuf,
-    dir: Option<PathBuf>,
+    /// Where to create it; `None` is the system temporary directory, looked
+    /// up only when something spills (a platform without one can still
+    /// build what fits in memory).
+    root: Option<PathBuf>,
+    dir: Option<PrivateDir>,
     next: u32,
 }
 
 impl SpillDir {
     fn new(root: Option<&Path>) -> SpillDir {
-        let root = root
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
         SpillDir {
-            root,
+            root: root.map(Path::to_path_buf),
             dir: None,
             next: 0,
         }
     }
 
     fn create_file(&mut self) -> io::Result<File> {
-        if self.dir.is_none() {
-            let pid = std::process::id();
-            let mut attempt = 0u32;
-            loop {
-                let candidate = self.root.join(format!(".vzc-spill-{pid}-{attempt}"));
-                match fs::create_dir(&candidate) {
-                    Ok(()) => {
-                        self.dir = Some(candidate);
-                        break;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 10_000 => {
-                        attempt += 1
-                    }
-                    Err(e) => return Err(e),
-                }
+        let dir = match self.dir.take() {
+            Some(dir) => dir,
+            None => {
+                let root = self.root.clone().unwrap_or_else(std::env::temp_dir);
+                PrivateDir::create(&root, "spill")?
             }
-        }
-        let dir = self
-            .dir
-            .as_ref()
-            .ok_or_else(|| io::Error::other("no spill directory"))?;
-        let path = dir.join(format!("level-{}.bin", self.next));
+        };
+        let file = dir.create_file(&format!("level-{}.bin", self.next));
+        self.dir = Some(dir);
         self.next += 1;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-    }
-}
-
-impl Drop for SpillDir {
-    fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            let _ = fs::remove_dir_all(dir);
-        }
+        file
     }
 }
 
@@ -367,8 +344,24 @@ fn check_base(base: u64) -> Result<()> {
     Ok(())
 }
 
+/// "The header is at most 64 MiB; a writer refuses metadata that would make
+/// it larger" (§2.3).
+fn header_too_long<T>() -> Result<T> {
+    invalid("the header would be longer than 64 MiB (the format's limit): shorten the metadata")
+}
+
 fn check_meta(meta: &Option<Vec<(String, String)>>) -> Result<()> {
     if let Some(entries) = meta {
+        // Refuse hopeless metadata before reading any input: the header
+        // holds every key and value at least once. The exact check is made
+        // on the finished header, before the first byte is written.
+        let text: u64 = entries
+            .iter()
+            .map(|(key, value)| (key.len() + value.len()) as u64)
+            .sum();
+        if text > MAX_HEADER {
+            return header_too_long();
+        }
         for (i, (key, _)) in entries.iter().enumerate() {
             if entries[..i].iter().any(|(k, _)| k == key) {
                 return invalid(format!("meta key {key:?} is given twice"));
@@ -962,6 +955,11 @@ fn explicit_levels<T: Sample, RX: Read, RY: Read>(
         }
     }
     levels.sort_by(|a, b| b.bucket.total_cmp(&a.bucket));
+    // Two widths that round to the same double are one level (§2.3). It
+    // happens when D0 is the smallest subnormal: 1.5 * D0 rounds to 2 * D0,
+    // and the second chain repeats the first. Equal widths give equal
+    // records, so either copy will do.
+    levels.dedup_by(|later, kept| later.bucket == kept.bucket);
     let (min, max) = global.unwrap_or((zero, zero));
     Ok(ExplicitLevels { levels, min, max })
 }
@@ -1089,13 +1087,14 @@ fn write_file<RX: Read + Seek, RY: Read + Seek, W: Write>(
         })
         .collect();
     let text = header.assign_offsets()?;
+    // Nothing has been written yet: a refusal leaves `out` untouched.
+    let header_len = match u32::try_from(text.len()) {
+        Ok(len) if u64::from(len) <= MAX_HEADER => len,
+        _ => return header_too_long(),
+    };
 
     out.write_all(&MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
-    let header_len = match u32::try_from(text.len()) {
-        Ok(len) => len,
-        Err(_) => return invalid("the header would be 4 GiB or larger"),
-    };
     out.write_all(&header_len.to_le_bytes())?;
     out.write_all(text.as_bytes())?;
     let mut pos = 16 + text.len() as u64;

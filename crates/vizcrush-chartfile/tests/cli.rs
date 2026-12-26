@@ -470,3 +470,212 @@ fn usage_errors_exit_with_2_and_failures_with_1() {
         "{view}"
     );
 }
+
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_output_cannot_be_an_input_and_is_replaced_whole() {
+    let dir = scratch("alias");
+    let y = path(&dir, "y.raw");
+    let y_bytes: Vec<u8> = (0..1000i32).flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(&y, &y_bytes).unwrap();
+    let x = path(&dir, "x.raw");
+    let x_bytes: Vec<u8> = (0..1000).flat_map(|i| (i as f64).to_le_bytes()).collect();
+    std::fs::write(&x, &x_bytes).unwrap();
+    let csv = path(&dir, "in.csv");
+    let csv_text: String = (0..50).map(|i| format!("{i},{}\n", i * 3)).collect();
+    std::fs::write(&csv, &csv_text).unwrap();
+
+    // Every way of naming the y column as the output is refused, and the
+    // column is left as it was.
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let mut aliases = vec![y.clone(), path(&sub, "../y.raw")];
+    #[cfg(unix)]
+    {
+        let soft = path(&dir, "soft.vzc");
+        std::os::unix::fs::symlink(&y, &soft).unwrap();
+        let hard = path(&dir, "hard.vzc");
+        std::fs::hard_link(&y, &hard).unwrap();
+        aliases.push(soft);
+        aliases.push(hard);
+    }
+    let before = names(&dir);
+    for alias in &aliases {
+        let output = vzc(&[
+            "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", alias,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "-o {alias}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("is the --y input"),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(std::fs::read(&y).unwrap(), y_bytes, "-o {alias}");
+        // Explicit mode: the y column and the x column.
+        let output = vzc(&["build", "--y", &y, "--dtype", "i32", "--x", &x, "-o", alias]);
+        assert_eq!(output.status.code(), Some(2), "-o {alias}");
+        assert_eq!(std::fs::read(&y).unwrap(), y_bytes, "-o {alias}");
+    }
+    let output = vzc(&["build", "--y", &y, "--dtype", "i32", "--x", &x, "-o", &x]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("is the --x input"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read(&x).unwrap(), x_bytes);
+    let output = vzc(&[
+        "build", "--csv", &csv, "--x-col", "0", "--y-col", "1", "-o", &csv,
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("is the --csv input"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), csv_text);
+    assert_eq!(names(&dir), before, "a refused build left something behind");
+
+    // A build that fails leaves an existing output as it was, a new output
+    // absent, and no temporary file.
+    let out = path(&dir, "out.vzc");
+    ok(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &out,
+    ]);
+    let good = std::fs::read(&out).unwrap();
+    assert_eq!(ok(&["verify", &out, "--viewports", "5"]), "ok\n");
+    let nan = path(&dir, "nan.raw");
+    let mut nan_bytes: Vec<u8> = (0..1000).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    nan_bytes[2000..2004].copy_from_slice(&f32::NAN.to_le_bytes());
+    std::fs::write(&nan, &nan_bytes).unwrap();
+    let listing = names(&dir);
+    for target in [out.clone(), path(&dir, "new.vzc")] {
+        let output = vzc(&[
+            "build", "--y", &nan, "--dtype", "f32", "--start", "0", "--step", "1", "-o", &target,
+        ]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("not finite"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        good,
+        "a failed build damaged the old output"
+    );
+    assert_eq!(names(&dir), listing, "a failed build left something behind");
+
+    // A build that succeeds replaces the old output, keeps its permissions
+    // and leaves no temporary file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    ok(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "5", "--step", "2", "-o", &out,
+    ]);
+    assert!(ok(&["info", &out]).contains(r#""x":{"start":5,"step":2}"#));
+    assert_eq!(ok(&["verify", &out, "--viewports", "5"]), "ok\n");
+    assert_eq!(names(&dir), listing);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // An output that is a symbolic link is written through, not replaced.
+        let real = path(&dir, "real.vzc");
+        let link = path(&dir, "link.vzc");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        ok(&[
+            "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &link,
+        ]);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), good);
+    }
+}
+
+#[test]
+fn csv_scratch_files_are_private_and_removed() {
+    let dir = scratch("csv-scratch");
+    let csv = path(&dir, "in.csv");
+    let csv_text: String = (0..200).map(|i| format!("{i},{}\n", i % 9)).collect();
+    std::fs::write(&csv, &csv_text).unwrap();
+    let temp = dir.join("temp");
+    std::fs::create_dir(&temp).unwrap();
+    // What an attacker who can write to the temporary directory could do
+    // when the scratch files were named after the process id and opened
+    // with File::create: plant links there and have them followed.
+    let victim = path(&dir, "victim");
+    std::fs::write(&victim, "precious\n").unwrap();
+    #[cfg(unix)]
+    {
+        let me = std::process::id();
+        for pid in me..me + 3000 {
+            for column in ["y", "x"] {
+                let planted = temp.join(format!(".vzc-csv-{pid}.{column}"));
+                std::os::unix::fs::symlink(&victim, planted).unwrap();
+            }
+        }
+    }
+    let planted = names(&temp);
+    let out = path(&dir, "out.vzc");
+    let temp_dir = temp.to_string_lossy().into_owned();
+    ok(&[
+        "build",
+        "--csv",
+        &csv,
+        "--x-col",
+        "0",
+        "--y-col",
+        "1",
+        "--temp-dir",
+        &temp_dir,
+        "-o",
+        &out,
+    ]);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n");
+    assert_eq!(names(&temp), planted, "scratch files were left behind");
+    assert_eq!(ok(&["verify", &out, "--viewports", "5"]), "ok\n");
+    assert!(ok(&["info", &out]).contains(r#""mode":"explicit","count":200"#));
+
+    // A CSV that fails half way leaves no scratch directory and no output.
+    let bad = path(&dir, "bad.csv");
+    std::fs::write(&bad, format!("{csv_text}oops,1\n")).unwrap();
+    let failed = path(&dir, "failed.vzc");
+    let output = vzc(&[
+        "build",
+        "--csv",
+        &bad,
+        "--x-col",
+        "0",
+        "--y-col",
+        "1",
+        "--temp-dir",
+        &temp_dir,
+        "-o",
+        &failed,
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n");
+    assert_eq!(names(&temp), planted);
+    assert!(!std::path::Path::new(&failed).exists());
+}

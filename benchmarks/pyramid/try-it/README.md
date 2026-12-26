@@ -58,25 +58,38 @@ The host does not have to support `Range`. If it answers a range request with `2
 
 ### What `mountViewer` returns
 
-| Member                  | Meaning                                                                                       |
-| ----------------------- | --------------------------------------------------------------------------------------------- |
-| `ready`                 | Promise: the first exact whole-series picture of the initial source is drawn                  |
-| `open(source)`          | Open another file; resolves like `ready`                                                      |
-| `generate(points?)`     | Build a series in the browser with `buildChartFile` and open it (labelled as generated)       |
-| `reset()`               | Show the whole series                                                                         |
-| `zoom(steps, column?)`  | Move along the ladder; positive zooms in, around a device-pixel column (default: centre)      |
-| `pan(columns)`          | Move by whole device-pixel columns; positive is later in the series                           |
-| `setYLock(locked)`      | Lock the y scale to the file's range, or follow the visible range                             |
-| `refreshTheme()`        | Re-read the colour properties after the page changes theme                                    |
-| `stats`                 | The stats object (below)                                                                      |
-| `chart`                 | The open `ChartFile`, or `null`                                                               |
-| `columns`               | Device-pixel columns of the chart                                                             |
-| `firstPaintMs`          | Milliseconds from navigation start to the first exact whole-series picture                    |
-| `runTrace(seed, steps)` | Replay a seeded pan-and-zoom sequence and return frame and answer timings                     |
-| `chartfile`             | The reader module (`ChartFile`, `httpSource`, `blobSource`, `bufferSource`, `buildChartFile`) |
-| `destroy()`             | Cancel requests, remove listeners and empty the container                                     |
+| Member                  | Meaning                                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `ready`                 | Promise: the first exact whole-series picture of the initial source is drawn                                 |
+| `open(source)`          | Open another file; settles like `ready`, for the source it was given                                         |
+| `generate(points?)`     | Build a series in the browser with `buildChartFile` and open it (labelled as generated); settles like `open` |
+| `reset()`               | Show the whole series                                                                                        |
+| `zoom(steps, column?)`  | Move along the ladder; positive zooms in, around a device-pixel column (default: centre)                     |
+| `pan(columns)`          | Move by whole device-pixel columns; positive is later in the series                                          |
+| `setYLock(locked)`      | Lock the y scale to the file's range, or follow the visible range                                            |
+| `refreshTheme()`        | Re-read the colour properties after the page changes theme                                                   |
+| `stats`                 | The stats object (below)                                                                                     |
+| `chart`                 | The open `ChartFile`, or `null`                                                                              |
+| `columns`               | Device-pixel columns of the chart                                                                            |
+| `firstPaintMs`          | Milliseconds from navigation start to the first exact whole-series picture                                   |
+| `runTrace(seed, steps)` | Replay a seeded pan-and-zoom sequence and return frame and answer timings                                    |
+| `chartfile`             | The reader module (`ChartFile`, `httpSource`, `blobSource`, `bufferSource`, `buildChartFile`)                |
+| `destroy()`             | Cancel requests, reject what is pending, remove listeners and empty the container                            |
 
 `stats` holds `columns`, `pointsInView`, `totalPoints`, `mode` (`aligned`, `raw` or `approximate`), `bucketsPerColumn`, `exact`, `pending` (an exact answer is on its way), `level`, `xMin`, `xMax`, `answerMs`, `lastRequests`, `lastBytes`, `lastFromMemory`, `totalRequests`, `totalBytes`, `wholeFile`, `bytesDownloaded`, `fps` and `firstPaintMs`. `totalBytes` counts the bytes the reader asked for. When the host ignored `Range`, `wholeFile` is true and `bytesDownloaded` is what crossed the network (the size of the file); the HUD then says "whole file downloaded once" in place of the total.
+
+### How the promises settle
+
+`ready`, `open()` and `generate()` each belong to one source. They resolve when that source's first whole-series picture is drawn (at once for a file with no points). They reject with the error that stopped the file from opening, which `onError` also receives. And they reject with a `ViewerSupersededError` when another source is opened, or `destroy()` is called, before that picture: they never resolve on another source's picture, and the download of a replaced source is cancelled. `runTrace()` rejects the same way when its source is replaced or the viewer destroyed.
+
+```js
+import { mountViewer, ViewerSupersededError } from "./viewer.js";
+
+viewer.open({ url: "other.vzc" }).catch((error) => {
+  if (error instanceof ViewerSupersededError) return; // the user picked something else
+  console.error(error);
+});
+```
 
 ### Events
 

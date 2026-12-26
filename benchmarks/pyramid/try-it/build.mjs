@@ -19,6 +19,10 @@
 //
 // The sample is built with the `vzc` binary when target/release/vzc exists and
 // with the TypeScript builder otherwise; both write the same bytes.
+//
+// Everything is built in a hidden folder inside --out and moved into place
+// only after every check has passed, so a build that fails leaves the three
+// files as they were: those of the last good build, or none.
 
 import { spawnSync } from "node:child_process";
 import {
@@ -28,14 +32,16 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readdirSync,
   readSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "vite";
 import { parseFlags, repositoryRoot } from "../measure.mjs";
 
@@ -47,6 +53,7 @@ const flags = parseFlags(process.argv.slice(2), {
   sample: true,
 });
 const out = resolve(flags.out);
+const STAGING_PREFIX = ".building-";
 const readerEntry = join(repositoryRoot, "packages/chartfile/dist/index.js");
 if (!existsSync(readerEntry)) {
   throw new Error(
@@ -55,6 +62,14 @@ if (!existsSync(readerEntry)) {
 }
 mkdirSync(out, { recursive: true });
 const scratch = mkdtempSync(join(tmpdir(), "vzc-try-it-build-"));
+// Inside --out, so that moving a finished file into place is a rename on one
+// file system and never a copy that could stop half way, and so that the
+// 28 MB sample is never written anywhere git does not already ignore. What a
+// killed build left behind is cleared first.
+for (const name of readdirSync(out)) {
+  if (name.startsWith(STAGING_PREFIX)) rmSync(join(out, name), { recursive: true, force: true });
+}
+const staging = mkdtempSync(join(out, STAGING_PREFIX));
 
 try {
   // viewer.js: the example's module, importing the reader from the file beside it.
@@ -70,7 +85,7 @@ try {
   if (/^\s*import\s[^;]*?from\s+["'](?!\.\/chartfile\.js)/mu.test(viewer)) {
     throw new Error("viewer.js imports something other than the reader");
   }
-  writeFileSync(join(out, "viewer.js"), viewer);
+  writeFileSync(join(staging, "viewer.js"), viewer);
 
   // chartfile.js: the reader package as one readable module.
   await build({
@@ -88,7 +103,7 @@ try {
   });
   const reader = readFileSync(join(scratch, "chartfile.js"), "utf8");
   if (/^\s*import\s/mu.test(reader)) throw new Error("the bundled reader still has imports");
-  writeFileSync(join(out, "chartfile.js"), reader);
+  writeFileSync(join(staging, "chartfile.js"), reader);
 
   // sample.vzc: the first --samples samples of the recording.
   let sample = null;
@@ -127,7 +142,7 @@ try {
       source: `${info.dataset}; ${info.source.bucket}; first ${samples} samples of ${info.source.keys[0]} onwards`,
       attribution: `${info.citation.network} ${info.citation.dataCenter}`,
     };
-    const target = join(out, "sample.vzc");
+    const target = join(staging, "sample.vzc");
     const vzc = join(repositoryRoot, "target/release/vzc");
     let builder;
     if (existsSync(vzc)) {
@@ -155,10 +170,20 @@ try {
     }
     const bytes = statSync(target).size;
     if (bytes > flags.maxBytes) {
-      rmSync(target);
       throw new Error(`sample.vzc would be ${bytes} bytes, over --max-bytes ${flags.maxBytes}`);
     }
+    // The last check: the reader that ships beside it opens it.
+    const bundled = await import(pathToFileURL(join(staging, "chartfile.js")).href);
+    const chart = await bundled.ChartFile.open(bundled.bufferSource(readFileSync(target)));
+    if (chart.count !== samples) {
+      throw new Error(`sample.vzc holds ${chart.count} points where ${samples} were written`);
+    }
     sample = { samples, bytes, builder };
+  }
+
+  // Every check has passed: put the files in place.
+  for (const name of ["viewer.js", "chartfile.js", ...(sample ? ["sample.vzc"] : [])]) {
+    renameSync(join(staging, name), join(out, name));
   }
 
   console.log(`wrote ${out}`);
@@ -171,4 +196,5 @@ try {
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
+  rmSync(staging, { recursive: true, force: true });
 }

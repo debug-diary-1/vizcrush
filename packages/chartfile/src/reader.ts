@@ -622,10 +622,22 @@ export class ChartFile {
           lo = min[c];
           hi = max[c];
         }
+        // A stored value that is not finite is damage (spec 2.3). NaN is
+        // the one value that is neither below lo nor at least lo, so it is
+        // caught on the branch a sample in range never takes; an infinity
+        // ends up in lo or hi.
+        let nan = false;
         for (let i = a - at; i < b - at; i++) {
           const v = y[i];
-          if (v < lo) lo = v;
-          else if (v > hi) hi = v;
+          if (!(v >= lo)) {
+            if (v < lo) lo = v;
+            else nan = true;
+          } else if (v > hi) hi = v;
+        }
+        if (nan || lo === -Infinity || hi === Infinity) {
+          let i = a - at;
+          while (i < b - at - 1 && Number.isFinite(y[i])) i++;
+          throw new Error(`vzc: corrupt file: y[${at + i}] is ${y[i]}`);
         }
         min[c] = lo;
         max[c] = hi;
@@ -873,6 +885,7 @@ export class ChartFile {
         if (!(xi >= previous) || !Number.isFinite(xi)) {
           throw new Error(`vzc: corrupt file: x[${at + i}] is ${xi} after ${previous}`);
         }
+        if (yi - yi !== 0) throw new Error(`vzc: corrupt file: y[${at + i}] is ${yi}`);
         previous = xi;
         // Points past the viewport (a few, at the end of the range) are
         // still checked for order: one x out of place must not pass for an edge.

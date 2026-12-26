@@ -13,8 +13,10 @@
         <p class="lede">
           A <code>.vzc</code> file holds the series and a ladder of pre-reduced levels. The page
           fetches only the bytes behind the pixels on screen, with HTTP range requests against a
-          plain static file. Every viewport you can reach here is drawn exactly: the picture equals
-          the one the raw points would give.
+          plain static file. For an evenly sampled series every viewport you can reach here is drawn
+          exactly: the picture equals the one the raw points would give. A file with its own
+          timestamps can, zoomed far in, show a bounded approximate view; the badge under the chart
+          says which you are looking at.
         </p>
       </header>
       <div id="chart" aria-label="Chart file viewer"></div>

@@ -100,6 +100,18 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def recorded(json_path, paths):
+    """True if the metadata file lists both columns with their hashes."""
+    try:
+        with open(json_path) as f:
+            meta = json.load(f)
+        return all(
+            meta[axis]["file"] == os.path.basename(path) and meta[axis]["sha256"] for axis, path in zip("xy", paths)
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def iso(ms):
     whole = dt.datetime.fromtimestamp(int(ms) // 1000, dt.timezone.utc)
     return f"{whole:%Y-%m-%dT%H:%M:%S}.{int(ms) % 1000:03d}Z"
@@ -123,9 +135,19 @@ def main():
     stem = os.path.join(args.out, f"ticks-{args.symbol.lower()}")
     x_path, y_path = stem + ".x.f64", stem + ".y.f64"
     state_path = os.path.join(args.out, "ticks.state.json")
-    if os.path.exists(x_path) and os.path.exists(y_path) and not os.path.exists(x_path + ".partial"):
-        print(f"{x_path} already exists; nothing to do")
-        return
+    json_path = os.path.join(args.out, "ticks.json")
+    columns = (x_path, y_path)
+    # Final names without a .partial mean the trades are all there. The run is only over once
+    # ticks.json records the files, though: a run stopped in between is finished below.
+    renamed = [os.path.exists(path) and not os.path.exists(path + ".partial") for path in columns]
+    if all(renamed) and not os.path.exists(state_path):
+        if recorded(json_path, columns):
+            print(f"{x_path} already exists; nothing to do")
+            return
+        raise SystemExit(
+            f"{x_path} and {y_path} exist, but {json_path} does not record them and there is no "
+            f"{state_path} to finish them from; remove the files to fetch them again"
+        )
 
     request = {"symbol": args.symbol, "start": args.start, "days": args.days, "trades": args.trades}
     state = {
@@ -145,7 +167,12 @@ def main():
         "missingDays": [],
         "sources": [],
     }
-    resume = os.path.exists(state_path) and os.path.exists(x_path + ".partial") and os.path.exists(y_path + ".partial")
+
+    def fetched():
+        return state["daysDone"] >= args.days or bool(args.trades and state["count"] >= args.trades)
+
+    present = [done or os.path.exists(path + ".partial") for done, path in zip(renamed, columns)]
+    resume = os.path.exists(state_path) and all(present)
     if resume:
         with open(state_path) as f:
             saved = json.load(f)
@@ -153,16 +180,19 @@ def main():
             raise SystemExit(f"{state_path} belongs to a different request; remove it and the .partial files")
         state = saved
         print(f"resuming at trade {state['count']:,}, day {state['daysDone']}")
+    if resume and any(renamed) and not fetched():  # a column is only renamed once the fetch is over
+        raise SystemExit(f"{state_path} does not match the files in {args.out}; remove them to start over")
     outs = []
-    for path in (x_path, y_path):
-        f = open(path + ".partial", "r+b" if resume else "w+b")
-        f.truncate(state["count"] * 8)  # drop anything written after the last saved state
-        f.seek(state["count"] * 8)
-        outs.append(f)
-    fx, fy = outs
+    if not (resume and fetched()):  # otherwise it stopped after the last day: nothing left to fetch
+        for path in columns:
+            f = open(path + ".partial", "r+b" if resume else "w+b")
+            f.truncate(state["count"] * 8)  # drop anything written after the last saved state
+            f.seek(state["count"] * 8)
+            outs.append(f)
+        fx, fy = outs
 
     first_day = dt.date.fromisoformat(args.start)
-    while state["daysDone"] < args.days and not (args.trades and state["count"] >= args.trades):
+    while not fetched():
         day = first_day + dt.timedelta(days=state["daysDone"])
         key = f"data/spot/daily/aggTrades/{args.symbol}/{args.symbol}-aggTrades-{day}.zip"
         zipped = download(key)
@@ -210,14 +240,19 @@ def main():
         write_json(state_path, state)
         print(f"{key}  {state['count']:>12,} trades", flush=True)
 
+    # Every step from here can be repeated, so a run stopped anywhere below finishes on a restart.
+    # The state file goes last: while it exists, the metadata is not complete.
     for f in outs:
         f.close()
-    os.replace(x_path + ".partial", x_path)
-    os.replace(y_path + ".partial", y_path)
-    last_day = first_day + dt.timedelta(days=state["daysDone"] - 1)
     n = state["count"]
+    for path in columns:
+        if os.path.exists(path + ".partial"):
+            if os.path.getsize(path + ".partial") != n * 8:
+                raise SystemExit(f"{path}.partial has the wrong size")
+            os.replace(path + ".partial", path)
+    last_day = first_day + dt.timedelta(days=state["daysDone"] - 1)
     write_json(
-        os.path.join(args.out, "ticks.json"),
+        json_path,
         {
             "dataset": "Binance spot aggregated trades (aggTrades), one symbol",
             "symbol": args.symbol,

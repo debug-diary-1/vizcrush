@@ -132,7 +132,6 @@ export function machineInfo() {
 export function headerSummary(header, fileBytes) {
   const levelBytes = header.levels.reduce((sum, level) => sum + level.byteLength, 0);
   const dirBytes = header.levels.reduce((sum, level) => sum + (level.dir?.byteLength ?? 0), 0);
-  const kind = header.meta?.kind;
   return {
     mode: header.mode,
     count: header.count,
@@ -150,14 +149,48 @@ export function headerSummary(header, fileBytes) {
       ? round((levelBytes + dirBytes) / header.y.byteLength, 4)
       : null,
     meta: header.meta ?? null,
-    // Scores use recordings. A file says which it is in header.meta.kind.
-    data:
-      kind === "recording"
-        ? "real recording"
-        : kind === "generated"
-          ? "generated"
-          : "unknown (header.meta.kind is absent)",
+    data: dataLabel(header.meta),
   };
+}
+
+/**
+ * What a result says about where its data came from. Scores use recordings; a
+ * file says which it is in `header.meta.kind`, and generated data is always
+ * labelled as generated.
+ *
+ * @param {{ kind?: unknown } | null | undefined} meta
+ */
+export function dataLabel(meta) {
+  const kind = meta?.kind;
+  return kind === "recording"
+    ? "real recording"
+    : kind === "generated"
+      ? "generated"
+      : "unknown (header.meta.kind is absent)";
+}
+
+/**
+ * Fill the first `length` bytes of `buffer` from `position` in an open file.
+ * One `read` may return fewer bytes than asked for, so this reads until the
+ * bytes are all there, and throws if the file ends first: a short file must
+ * not leave zeros, or bytes of an earlier read, to be taken for data.
+ *
+ * @param {{ read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesRead: number }> }} handle
+ * @param {Uint8Array} buffer
+ * @param {number} length
+ * @param {number} position
+ */
+export async function readExactly(handle, buffer, length, position) {
+  let filled = 0;
+  while (filled < length) {
+    const { bytesRead } = await handle.read(buffer, filled, length - filled, position + filled);
+    if (bytesRead === 0) {
+      throw new Error(
+        `the file ends at byte ${position + filled}: ${length} bytes were due from byte ${position}`,
+      );
+    }
+    filled += bytesRead;
+  }
 }
 
 /** @param {string[]} argv @param {Record<string, string | number | boolean>} defaults */
@@ -199,4 +232,109 @@ export function writeResults(path, results) {
   if (existsSync(oxfmt) && resolve(path).startsWith(repositoryRoot)) {
     spawnSync(oxfmt, [path], { cwd: repositoryRoot, stdio: "ignore" });
   }
+}
+
+/** A seeded generator of numbers in [0, 1): the same seed, the same viewports. */
+export function mulberry32(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * The cold aligned viewport to measure: `width` columns of one bucket each on
+ * a level picked at random among those with at least `width` records, so that
+ * every column holds data. A file too small to have such a level gets
+ * `{ skipped }` with the reason, and the measurement is left out.
+ *
+ * @param {{ levels: { bucket: number, records: number }[] }} header
+ * @param {number} width
+ * @param {() => number} random
+ */
+export function coldAlignedViewport(header, width, random) {
+  const usable = header.levels
+    .map((level, index) => ({ level, index }))
+    .filter(({ level }) => level.records >= width);
+  if (usable.length === 0) {
+    const most = Math.max(0, ...header.levels.map((level) => level.records));
+    return {
+      skipped: `no level of this file has ${width} records (the largest has ${most}), so no aligned viewport fills ${width} columns`,
+    };
+  }
+  const pick = usable[Math.floor(random() * usable.length)];
+  const firstBucket = Math.floor(random() * (pick.level.records - width + 1));
+  return {
+    viewport: {
+      xMin: 0,
+      xMax: 1,
+      width,
+      aligned: { level: pick.index, firstBucket, bucketsPerColumn: 1 },
+    },
+    columnWidth: pick.level.bucket,
+  };
+}
+
+/**
+ * The cold raw viewport to measure: the largest one the reader answers from
+ * the raw points, `64 * width` of them, at a random place and off the bucket
+ * grid. It is chosen by counting samples, not by a share of the x range: in a
+ * file with its own x values a share of the range says nothing about how many
+ * points it holds.
+ *
+ * For such a file `xAt(i)` must return the x of sample `i`. The window is
+ * `[x[a], x[a + points])` with `a` moved back to the first sample that shares
+ * its x, so it holds at most `points` samples, and fewer only where equal x
+ * values straddle its right edge. `points` in the result is the count it
+ * holds. A file with too few samples, or one whose equal x values leave no
+ * such window, gets `{ skipped }`.
+ *
+ * @param {object} header the file's header
+ * @param {number} width
+ * @param {() => number} random
+ * @param {(index: number) => number} [xAt]
+ */
+export function coldRawViewport(header, width, random, xAt) {
+  const points = 64 * width;
+  const count = header.count;
+  if (count < points + 3) {
+    return {
+      skipped: `the file holds ${count} points, fewer than the ${points} (64 per column) this measurement reads`,
+    };
+  }
+  if (header.mode === "uniform") {
+    const first = Math.floor(random() * (count - points - 2)) + 0.5;
+    const { start, step } = header.x;
+    return {
+      viewport: { xMin: start + first * step, xMax: start + (first + points) * step, width },
+      points,
+    };
+  }
+  /** The first sample whose x is at least `value`. */
+  const lowerBound = (value) => {
+    let low = 0;
+    let high = count;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (xAt(middle) < value) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const drawn = Math.floor(random() * (count - points));
+    const xMin = xAt(drawn);
+    const from = lowerBound(xMin);
+    const xMax = xAt(from + points);
+    const to = lowerBound(xMax);
+    // Equal x values across the whole stretch leave nothing between the edges.
+    if (to - from >= points / 2) return { viewport: { xMin, xMax, width }, points: to - from };
+  }
+  return {
+    skipped: `no window of about ${points} points could be cut between distinct x values (too many samples share one x)`,
+  };
 }

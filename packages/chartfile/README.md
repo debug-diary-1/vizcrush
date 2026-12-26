@@ -37,13 +37,13 @@ console.log(view.mode, view.exact, view.requests, view.bytesFetched);
 
 ## Sources
 
-| Function                 | Reads from                                                                  |
-| ------------------------ | --------------------------------------------------------------------------- |
-| `httpSource(url, init?)` | HTTP `Range` requests. A server that answers 200 is read once, from memory. |
-| `blobSource(blob)`       | A `File` or `Blob`, with `Blob.slice`.                                      |
-| `bufferSource(bytes)`    | An `ArrayBuffer` or `Uint8Array`.                                           |
-| `fileSource(path)`       | A local file. Import it from `@vizcrush/chartfile/node`.                    |
-| any `{ size(), read() }` | Your own `ByteSource`.                                                      |
+| Function                           | Reads from                                                                  |
+| ---------------------------------- | --------------------------------------------------------------------------- |
+| `httpSource(url, init?, options?)` | HTTP `Range` requests. A server that answers 200 is read once, from memory. |
+| `blobSource(blob)`                 | A `File` or `Blob`, with `Blob.slice`.                                      |
+| `bufferSource(bytes)`              | An `ArrayBuffer` or `Uint8Array`.                                           |
+| `fileSource(path)`                 | A local file. Import it from `@vizcrush/chartfile/node`.                    |
+| any `{ size(), read() }`           | Your own `ByteSource`.                                                      |
 
 A cross-origin server must expose `Content-Range` (`Access-Control-Expose-Headers`); without it the
 reader spends one extra `HEAD` request to learn the file size.
@@ -60,6 +60,28 @@ reader spends one extra `HEAD` request to learn the file size.
 A host that ignores `Range` still works, but costs one download of the whole file; `wholeFile` and
 `bytesDownloaded` are how a page can tell. A `ByteSource` of your own may report the same through an
 optional `transferred()` method.
+
+### What `httpSource` checks
+
+- **Memory.** A response is judged by its headers before any of its body is read, and the body is
+  read as a stream that is cut off the moment it runs past what was due, so a host cannot make the
+  reader hold more than it asked for. The whole-file fallback has a limit, `maxWholeFileBytes`
+  (default 1 GiB, `Infinity` for none): `httpSource(url, undefined, { maxWholeFileBytes: 64 * 2 ** 20 })`.
+  Above it the source fails with an error that says the host does not support range requests and
+  how large the file is.
+- **One revision.** The `ETag` of the first response (else its `Last-Modified`) is remembered. A
+  later response that carries another one fails with "changed while it was open", and nothing of it
+  is mixed with blocks already read; open the file again. Same-origin and outside browsers, later
+  range requests also carry the validator in `If-Range` (a strong `ETag` or a date), so a host that
+  honours it answers a replaced file with 200, which is refused the same way without being
+  downloaded. Cross-origin, `If-Range` is not sent, because it would force a CORS preflight the host
+  may not allow; hosts that ignore `If-Range` work as before. By the Fetch standard a browser
+  treats a request that carries `If-Range` as `no-store`, so those range reads should always go to
+  the network (not measured here); the block cache of the reader is what avoids repeats.
+- **What it cannot check.** When no validator is readable (the host sends none, or a cross-origin
+  host does not list `ETag` in `Access-Control-Expose-Headers`; `Last-Modified` is always readable),
+  a file replaced by another of the same length cannot be told apart, and the cache may then hold
+  blocks of both. A change of length is still caught. The format has no checksums.
 
 ## Viewports
 
@@ -82,8 +104,9 @@ both calls take an `AbortSignal`.
 
 A file that contradicts itself is refused, at `open` (a header over 64 MiB, sections that overlap,
 start inside the header or run past the end of the file) or by the `view` that meets the damage
-(level records or directory entries out of order, a point index outside the series). `httpSource`
-refuses a `206` whose `Content-Range` or body is not the range it asked for.
+(level records or directory entries out of order, a point index outside the series, a value that
+is not finite in a record or in the raw columns). `httpSource` refuses a `206` whose `Content-Range`
+or body is not the range it asked for.
 
 ## Building a file
 
@@ -101,6 +124,7 @@ const explicit = buildChartFile({ y: float64Values, x: timestamps });
 
 The builder works in memory and keeps the type of `y` (`Int16Array`, `Int32Array`, `Float32Array` or
 `Float64Array`). For series larger than memory use the `vzc` command-line tool of the Rust crate.
+`meta` is free-form strings, but the header that holds it is at most 64 MiB: more is a `RangeError`.
 
 ## License
 

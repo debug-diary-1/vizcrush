@@ -22,7 +22,9 @@ target/release/vzc build --y seismic.i32 --dtype i32 --start 1672531200.008393 -
 
 ## What is exact
 
-The chart has one pixel column per device pixel. Each wheel notch moves one step along the file's ladder of levels (1.33× or 1.5×) and each pan moves by whole columns, so the viewport on screen is always one the reader answers exactly: an aligned viewport on a stored level, or, below the finest level, the raw points. The HUD shows which, with an **exact** badge.
+The chart has one pixel column per device pixel. Each wheel notch moves one step along the file's ladder of levels (1.33× or 1.5×) and each pan moves by whole columns, so for an evenly sampled series the viewport on screen is always one the reader answers exactly: an aligned viewport on a stored level, or, below the finest level, the raw points.
+
+A file that carries its own `x` values is exact on its stored levels too. Below the finest one a window can hold more points than the reader reads raw (many samples on one timestamp, say); the reader then answers from whole buckets of a level and says so. Such a view is bounded, not exact: no point in the window is lost, and each is drawn in its own column or the one to its left ([format, 3.3](../../docs/reference/chart-file-format.md)). The badge in the HUD is the reader's own verdict on the picture on screen, not a promise: **exact**, **approximate**, or **loading** while the answer is on its way.
 
 The first view, **Whole series**, is fitted to the chart: each column holds a whole number of buckets of one level (`bucketsPerColumn` in the reader's aligned viewport), chosen so that the series fills at least 90% of the width. It is as exact as any other step.
 
@@ -62,6 +64,8 @@ const viewer = mountViewer(document.getElementById("chart"), {
 });
 await viewer.ready; // the first exact whole-series picture is on the canvas
 ```
+
+`ready` and `open(source)` settle against their own source: they resolve when that source's whole-series picture is drawn (at once for a file with no points), reject with the error that stopped the file from opening, and reject with a `ViewerSupersededError` (`error.name`) when another source is opened or `destroy()` is called first. They never resolve on another source's picture. Opening another source also cancels the download of the one it replaces.
 
 Colours come from CSS custom properties on the container: `--vzc-bg`, `--vzc-ink`, `--vzc-muted`, `--vzc-grid`, `--vzc-line`, `--vzc-accent`. The full list of options, methods and events is in [`benchmarks/pyramid/try-it/README.md`](../../benchmarks/pyramid/try-it/README.md), which also builds the module into a folder that needs no bundler.
 

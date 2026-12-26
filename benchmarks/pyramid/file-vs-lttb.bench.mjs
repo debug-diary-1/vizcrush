@@ -19,6 +19,7 @@ import { performance } from "node:perf_hooks";
 import { ChartFile } from "../../packages/chartfile/dist/index.js";
 import { fileSource } from "../../packages/chartfile/dist/node.js";
 import { lttbCore } from "../../packages/downsample/dist/cores.js";
+import { dataLabel, readExactly } from "./measure.mjs";
 
 const [vzcPath, rawPath, widthArg] = process.argv.slice(2);
 if (!vzcPath || !rawPath) {
@@ -54,7 +55,9 @@ async function readVisible(handle, first, count) {
   const view = new DataView(bytes.buffer);
   for (let done = 0; done < count; done += chunk) {
     const take = Math.min(chunk, count - done);
-    await handle.read(bytes, 0, take * 4, (first + done) * 4);
+    // A read may return fewer bytes than asked for, and a raw file shorter
+    // than the chart file says must fail here, not be scanned as zeros.
+    await readExactly(handle, bytes, take * 4, (first + done) * 4);
     for (let i = 0; i < take; i++) {
       y[done + i] = view.getInt32(i * 4, true);
       x[done + i] = first + done + i;
@@ -132,7 +135,7 @@ console.log(
     {
       benchmark: "file-vs-lttb",
       file: { points: count, mode: probe.header.mode, dtype: probe.header.y.dtype },
-      data: probe.header.meta?.kind === "recording" ? "real recording" : "unlabelled",
+      data: dataLabel(probe.header.meta),
       width: WIDTH,
       node: process.version,
       loadAverage1m: loadavg()[0],

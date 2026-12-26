@@ -130,7 +130,68 @@ export const conformanceCases = (full = 200) => [
     viewports: 80,
     derive: ({ x, y }) => ({ x: x.map((_, i) => 1.7e12 + Math.floor(i / 100) ** 2 / 1024), y }),
   },
+  {
+    // Spec 2.3: D0 is MIN_VALUE, so 1.5 * D0 and 2 * D0 are one double and one level.
+    name: "explicit-f64, 127 zeros then 2 * MIN_VALUE (derived)",
+    kind: "explicit-f64",
+    count: 128,
+    seed: 18,
+    viewports: 40,
+    minSpan: 0,
+    derive: ({ x, y }) => ({ x: x.map((_, i) => (i === 127 ? 2 * Number.MIN_VALUE : 0)), y }),
+  },
+  {
+    // Spec 2.3: widths 6, 3, 2, 1 times MIN_VALUE hold 3, 5, 4, 6 buckets and
+    // the limit is 4: the search ends at the first p that fails, D0 is 6 * MIN_VALUE.
+    name: "explicit-f64, subnormal x with bucket counts 3, 5, 4, 6 (derived)",
+    kind: "explicit-f64",
+    count: 256,
+    seed: 19,
+    viewports: 40,
+    minSpan: 0,
+    derive: ({ x, y }) => ({
+      x: x.map((_, i) => [0, 2, 3, 8, 9, 12][Math.min(5, Math.floor(i / 43))] * Number.MIN_VALUE),
+      y,
+    }),
+  },
+  {
+    // The same x with base 60: the limit is 5, so p = 1, 2, 3 fit with 3, 5, 4
+    // buckets. c_P is 4 and the smallest p that has it is 3: D0 is
+    // 2 * MIN_VALUE, not the 3 * MIN_VALUE at which the count was largest.
+    name: "explicit-f64, subnormal x where the bucket count falls: 3, 5, 4 (derived)",
+    kind: "explicit-f64",
+    count: 256,
+    seed: 20,
+    viewports: 40,
+    minSpan: 0,
+    base: 60,
+    derive: ({ x, y }) => ({
+      x: x.map((_, i) => [0, 2, 3, 8, 9, 12][Math.min(5, Math.floor(i / 43))] * Number.MIN_VALUE),
+      y,
+    }),
+  },
 ];
+
+/** What stands for an answer when a side refuses the question. */
+export const REFUSED = "error";
+
+/**
+ * Judge two answers: "same" text, "spelling" (equal values printed with
+ * different digits), "different", or "refused" when an answer was due
+ * (`mustAnswer`) and either side gave none. Without `mustAnswer` two refusals
+ * are the same answer.
+ */
+export function verdict(rust, ts, mustAnswer = false) {
+  if (mustAnswer && (rust === REFUSED || ts === REFUSED)) return "refused";
+  if (rust === ts) return "same";
+  try {
+    // JSON.stringify prints every double the same way, so equal values give equal text.
+    if (JSON.stringify(JSON.parse(rust)) === JSON.stringify(JSON.parse(ts))) return "spelling";
+  } catch {
+    // A refusal on one side only, or text that is not JSON.
+  }
+  return "different";
+}
 
 /**
  * Run `cases` against the `vzc` binary. `api` is the TypeScript side:
@@ -161,17 +222,12 @@ export async function conformance({ vzc, api, cases, log = console.log, error = 
     if (spellings <= 5) error(`SPELLING ${label}: ${message}`);
   };
 
-  /** Compare two JSON texts: equal text, equal values printed differently, or different values. */
-  function compareJson(label, what, rust, ts) {
-    if (rust === ts) return;
-    let same = false;
-    try {
-      // JSON.stringify prints every double the same way, so equal values give equal text.
-      same = JSON.stringify(JSON.parse(rust)) === JSON.stringify(JSON.parse(ts));
-    } catch {
-      // An error on one side only, or text that is not JSON.
-    }
-    (same ? spelling : fail)(label, `${what}: ${firstDifference(rust, ts)}`);
+  /** Compare two answers; `mustAnswer` makes a refusal by either side a failure. */
+  function compareJson(label, what, rust, ts, mustAnswer = false, why = "") {
+    const result = verdict(rust, ts, mustAnswer);
+    if (result === "same") return;
+    if (result === "refused") fail(label, `${what}: must be answered, but ${why}`);
+    else (result === "spelling" ? spelling : fail)(label, `${what}: ${firstDifference(rust, ts)}`);
   }
 
   /** Where two strings first differ, with a little context. */
@@ -285,7 +341,14 @@ export async function conformance({ vzc, api, cases, log = console.log, error = 
       }
 
       // 3. The readers agree on seeded viewports of every mode, reading the Rust file.
-      const file = await ChartFile.open(bufferSource(rustFile));
+      let file;
+      try {
+        file = await ChartFile.open(bufferSource(rustFile));
+      } catch (error) {
+        fail(label, `ChartFile.open refuses the file vzc built: ${error.message}`);
+        log(`FAIL ${label}: no viewport compared`);
+        continue;
+      }
       const header = file.header;
       const levels = header.levels;
       const n = header.count;
@@ -295,7 +358,10 @@ export async function conformance({ vzc, api, cases, log = console.log, error = 
       // The x interval of the data, widened so that viewports hang off both ends.
       const x0 = n ? file.xMin : 0;
       const x1 = n ? file.xMax : 1;
-      const span = Math.max(x1 - x0, header.mode === "uniform" ? header.x.step : 1e-3);
+      const span = Math.max(
+        x1 - x0,
+        header.mode === "uniform" ? header.x.step : (c.minSpan ?? 1e-3),
+      );
       const xAt = (i) =>
         header.mode === "uniform" ? header.x.start + i * header.x.step : series.x[i];
       const counts = { aligned: 0, raw: 0, approximate: 0, snap: 0 };
@@ -303,11 +369,20 @@ export async function conformance({ vzc, api, cases, log = console.log, error = 
       const compare = async (what, argv, viewport, options, expectMode) => {
         let rust;
         let ts;
-        // A viewport both sides refuse is agreement; the wording is not compared.
+        const why = [];
+        // A viewport both sides refuse is agreement (the wording is not
+        // compared), unless the case says what the answer must be.
         try {
           rust = run("query", out, ...argv);
-        } catch {
-          rust = "error";
+        } catch (error) {
+          rust = REFUSED;
+          why.push(
+            `vzc query failed: ${
+              String(error.stderr ?? error.message)
+                .trim()
+                .split("\n")[0]
+            }`,
+          );
         }
         try {
           const view = await file.view(viewport, options);
@@ -316,10 +391,18 @@ export async function conformance({ vzc, api, cases, log = console.log, error = 
             fail(label, `${what} ${argv.join(" ")}: expected mode ${expectMode}, got ${view.mode}`);
           }
           counts[view.mode]++;
-        } catch {
-          ts = "error";
+        } catch (error) {
+          ts = REFUSED;
+          why.push(`ChartFile.view threw: ${error.message}`);
         }
-        compareJson(label, `${what} ${argv.join(" ")}`, rust, ts);
+        compareJson(
+          label,
+          `${what} ${argv.join(" ")}`,
+          rust,
+          ts,
+          Boolean(expectMode),
+          why.join("; "),
+        );
       };
 
       for (let i = 0; i < c.viewports; i++) {
@@ -418,12 +501,12 @@ export async function conformance({ vzc, api, cases, log = console.log, error = 
           try {
             rust = run("snap", out, ...argv);
           } catch {
-            rust = "error";
+            rust = REFUSED;
           }
           try {
             ts = `${JSON.stringify(file.snap({ xMin, xMax, width }))}\n`;
           } catch {
-            ts = "error";
+            ts = REFUSED;
           }
           counts.snap++;
           compareJson(label, `snap ${argv.join(" ")}`, rust, ts);

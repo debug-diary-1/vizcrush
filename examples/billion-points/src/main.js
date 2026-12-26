@@ -24,7 +24,10 @@ const viewer = mountViewer(document.getElementById("chart"), {
 // With nothing to open, build a series here so the page is never empty. The
 // viewer labels it as generated.
 const ready = file || params.get("generate") === "0" ? viewer.ready : viewer.generate(points);
-ready.catch((error) => console.error(error));
+// Opening another file before this one is shown is not an error.
+ready.catch((error) => {
+  if (error?.name !== "ViewerSupersededError") console.error(error);
+});
 
 if (bench) {
   window.__vzc = {

@@ -4,7 +4,9 @@
 // It exists because the numbers in this directory depend on HTTP range
 // behaviour being right and observable: every response is logged with its byte
 // range, and the same process can delay or pace responses. It has no
-// dependencies and is not meant for production use.
+// dependencies. It is a tool for measuring on this machine and nothing else:
+// it listens on the loopback address by default, anyone who can reach it can
+// read and clear its request log, and it must not be exposed to a network.
 //
 //   node benchmarks/pyramid/serve.mjs --root examples/billion-points/dist \
 //     --mount /data/seismic.vzc=/data/seismic-100m.vzc --port 8787
@@ -19,7 +21,7 @@
 // GET /__log returns the request log as JSON; GET /__log?reset=1 also clears it.
 
 import { createReadStream, statSync, writeFileSync } from "node:fs";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -81,14 +83,21 @@ export function parseRange(header, size) {
 /**
  * Status and headers for a GET or HEAD of a `size`-byte resource.
  *
+ * With `etag`, the answer carries it, and a request's `If-Range` is honoured
+ * as RFC 9110 section 13.1.5 says: the range is served only when the
+ * validator is the resource's current strong entity tag; otherwise `Range` is
+ * ignored and the whole resource is sent with 200, which is how a reader
+ * learns that the file changed under it.
+ *
  * @param {string | undefined | null} rangeHeader
  * @param {number} size
- * @param {{ ranges?: boolean }} [options]
+ * @param {{ ranges?: boolean, etag?: string, ifRange?: string | null }} [options]
  * @returns {{ status: 200 | 206 | 416, headers: Record<string, string>, start: number, end: number, length: number }}
  */
 export function planResponse(rangeHeader, size, options = {}) {
-  const ranges = options.ranges !== false;
+  const ranges = options.ranges !== false && ifRangeHolds(options.ifRange, options.etag);
   const range = ranges ? parseRange(rangeHeader, size) : { kind: "whole" };
+  const validator = options.etag ? { ETag: options.etag } : {};
   if (range.kind === "unsatisfiable") {
     return {
       status: 416,
@@ -103,6 +112,7 @@ export function planResponse(rangeHeader, size, options = {}) {
     return {
       status: 206,
       headers: {
+        ...validator,
         "Accept-Ranges": "bytes",
         "Content-Range": `bytes ${range.start}-${range.end}/${size}`,
         "Content-Length": String(length),
@@ -114,11 +124,61 @@ export function planResponse(rangeHeader, size, options = {}) {
   }
   return {
     status: 200,
-    headers: { "Accept-Ranges": ranges ? "bytes" : "none", "Content-Length": String(size) },
+    headers: {
+      ...validator,
+      "Accept-Ranges": options.ranges !== false ? "bytes" : "none",
+      "Content-Length": String(size),
+    },
     start: 0,
     end: size - 1,
     length: size,
   };
+}
+
+/**
+ * Whether an `If-Range` header lets the `Range` beside it be served. No
+ * header: yes. A strong entity tag: only when it is the current one. A weak
+ * tag never matches (If-Range compares strongly), and neither does a date,
+ * because this server sends no `Last-Modified` to take one from.
+ *
+ * @param {string | undefined | null} header
+ * @param {string | undefined} etag the resource's current strong entity tag
+ */
+export function ifRangeHolds(header, etag) {
+  if (typeof header !== "string" || header.trim() === "") return true;
+  return etag !== undefined && header.trim() === etag;
+}
+
+/**
+ * A strong entity tag from a file's size and modification time: any write
+ * that changes either gives the file a new tag.
+ *
+ * @param {{ size: number, mtimeMs: number }} info
+ */
+export function entityTag(info) {
+  return `"${info.size.toString(16)}-${Math.round(info.mtimeMs).toString(16)}"`;
+}
+
+/**
+ * The real path of `file` if it lies inside the real path of the mount it was
+ * found under, else null. `resolveMount` confines a request by the text of
+ * its path; this confines it by where the path leads, so a symbolic link
+ * inside a mount cannot serve a file outside it. (The mount's own target may
+ * be a link: whoever started the server chose it.)
+ *
+ * @param {string} file
+ * @param {string} mountTarget
+ * @returns {Promise<string | null>}
+ */
+export async function confineToMount(file, mountTarget) {
+  let real;
+  let base;
+  try {
+    [real, base] = await Promise.all([realpath(file), realpath(mountTarget)]);
+  } catch {
+    return null;
+  }
+  return real === base || real.startsWith(base + sep) ? real : null;
 }
 
 /**
@@ -130,6 +190,17 @@ export function planResponse(rangeHeader, size, options = {}) {
  * @returns {string | null}
  */
 export function resolveMount(urlPath, mounts) {
+  return findMount(urlPath, mounts)?.file ?? null;
+}
+
+/**
+ * As `resolveMount`, and which mount the file was found under.
+ *
+ * @param {string} urlPath
+ * @param {{ prefix: string, target: string }[]} mounts longest prefix first
+ * @returns {{ file: string, mount: { prefix: string, target: string } } | null}
+ */
+export function findMount(urlPath, mounts) {
   if (urlPath.includes("\0")) return null;
   for (const mount of mounts) {
     const exact = urlPath === mount.prefix;
@@ -140,7 +211,7 @@ export function resolveMount(urlPath, mounts) {
     const rest = urlPath.slice(mount.prefix.length);
     const candidate = normalize(join(mount.target, rest));
     if (candidate !== mount.target && !candidate.startsWith(mount.target + sep)) return null;
-    return candidate;
+    return { file: candidate, mount };
   }
   return null;
 }
@@ -210,8 +281,8 @@ export function createStaticServer(options = {}) {
   const cors = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-    "Access-Control-Allow-Headers": "Range",
-    "Access-Control-Expose-Headers": "Accept-Ranges, Content-Length, Content-Range",
+    "Access-Control-Allow-Headers": "Range, If-Range",
+    "Access-Control-Expose-Headers": "Accept-Ranges, Content-Length, Content-Range, ETag",
     "Cache-Control": "no-store",
     ...(options.isolate
       ? {
@@ -261,11 +332,18 @@ export function createStaticServer(options = {}) {
       return;
     }
 
-    let file = resolveMount(path, mounts);
+    const found = findMount(path, mounts);
+    let file = found?.file ?? null;
     let info = file ? await stat(file).catch(() => null) : null;
     if (file && info?.isDirectory()) {
       file = join(file, "index.html");
       info = await stat(file).catch(() => null);
+    }
+    // The file is opened by its real path, and only when that path is inside
+    // the mount: a symbolic link must not lead out of what was mounted.
+    if (file && info?.isFile()) {
+      file = await confineToMount(file, found.mount.target);
+      info = file ? await stat(file).catch(() => null) : null;
     }
     const entry = { method: request.method, path, status: 404, range: null, bytes: 0, ms: 0 };
     entries.push(entry);
@@ -274,7 +352,11 @@ export function createStaticServer(options = {}) {
       return;
     }
 
-    const plan = planResponse(request.headers.range, info.size, settings);
+    const plan = planResponse(request.headers.range, info.size, {
+      ...settings,
+      etag: entityTag(info),
+      ifRange: request.headers["if-range"],
+    });
     entry.status = plan.status;
     if (plan.status === 206) entry.range = [plan.start, plan.end];
     const headers = {
@@ -299,16 +381,24 @@ export function createStaticServer(options = {}) {
     response.on("close", () => stream.destroy());
     const bytesPerMs = settings.kbps / 8;
     const bodyStarted = performance.now();
+    // A paced body goes out in pieces of about 20 ms of bytes, each one when
+    // the rate allows its last byte: a short response is delayed like a long
+    // one, and timer slop does not accumulate against the schedule.
+    const piece = bytesPerMs > 0 ? Math.max(64, Math.ceil(bytesPerMs * 20)) : Infinity;
     try {
       for await (const chunk of stream) {
-        if (response.destroyed) break;
-        if (!response.write(chunk)) await drained(response);
-        entry.bytes += chunk.length;
-        if (bytesPerMs > 0) {
-          // Pace against the schedule, so timer slop does not accumulate.
-          const due = entry.bytes / bytesPerMs - (performance.now() - bodyStarted);
-          if (due > 1) await sleep(due);
+        for (let offset = 0; offset < chunk.length && !response.destroyed; offset += piece) {
+          const part = piece >= chunk.length ? chunk : chunk.subarray(offset, offset + piece);
+          if (bytesPerMs > 0) {
+            const due =
+              (entry.bytes + part.length) / bytesPerMs - (performance.now() - bodyStarted);
+            if (due > 1) await sleep(due);
+            if (response.destroyed) break;
+          }
+          if (!response.write(part)) await drained(response);
+          entry.bytes += part.length;
         }
+        if (response.destroyed) break;
       }
     } finally {
       response.end();
