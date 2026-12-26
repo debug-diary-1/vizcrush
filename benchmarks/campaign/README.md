@@ -79,6 +79,18 @@ SESSIONS=5 node benchmarks/campaign/run-versions.mjs   # engine-version sweep ->
 node benchmarks/campaign/analyze-versions.mjs          # across-launch ranges, step detection
 ```
 
+```bash
+SESSIONS=5 node benchmarks/campaign/run-incumbents.mjs  # vizcrush vs npm incumbents, Node -> results/incumbents.json
+```
+
+The incumbent arm times the vizcrush kernels beside `downsample`, `d3-array`,
+`simple-statistics`, `rbush` and `kdbush`. An equivalence gate runs before any
+timing and throws when an incumbent's output disagrees with the vizcrush JS
+core, so a cell either has verified-equivalent arms or no numbers. Each library
+is timed on the input shape it is designed for; building that shape is measured
+separately as a conversion. Set `INCUMBENTS_OUT` to write under a different
+file name. No incumbent results are committed yet.
+
 `SESSIONS` must be a positive integer. To keep an independent repeat of the
 sweep, point `VERSIONS_OUT` at another file and hand it to the analyzer:
 
