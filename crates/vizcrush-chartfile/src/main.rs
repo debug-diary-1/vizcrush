@@ -27,7 +27,7 @@ USAGE
   vzc query <file.vzc> --x-min <A> --x-max <B> --width <W> [--raw-limit <N>]
   vzc query <file.vzc> --level <L> --first-bucket <K> --buckets-per-column <M> --width <W>
   vzc verify <file.vzc> [--viewports 100] [--seed 1] [--base 64 | --any-ladder]
-  vzc fixture --kind <uniform-i32|uniform-f64|explicit-f64> --count <N> --seed <S> --out-prefix <P>
+  vzc fixture --kind <uniform-i32|uniform-f64|explicit-f64|explicit-dup-f64> --count <N> --seed <S> --out-prefix <P>
 
 Raw files are headerless little-endian arrays. CSV columns are numbered from 0.
 --level is an index into the header's \"levels\" (0 is the coarsest).
@@ -575,7 +575,7 @@ fn cmd_fixture(raw: &[String]) -> Result<(), Failure> {
         Some(kind) => kind,
         None => {
             return usage(format!(
-                "option --kind: {kind_name:?} is not one of uniform-i32, uniform-f64, explicit-f64"
+                "option --kind: {kind_name:?} is not one of uniform-i32, uniform-f64, explicit-f64, explicit-dup-f64"
             ))
         }
     };

@@ -18,7 +18,7 @@ const standalone = source.replace(
   importStatement,
   "const ChartFile = null, blobSource = null, bufferSource = null, buildChartFile = null, httpSource = null;",
 );
-const { rasterColumns } = await import(
+const { fitStep, rasterColumns } = await import(
   `data:text/javascript;base64,${Buffer.from(standalone).toString("base64")}`
 );
 
@@ -178,5 +178,43 @@ describe("viewer rasterizer", () => {
     for (let r = 0; r < rows; r++) {
       expect(bitmap[r * width] + bitmap[r * width + 1], `row ${r}`).toBe(1);
     }
+  });
+});
+
+describe("whole-series step", () => {
+  // The levels of a file: buckets of 64·2^j and 96·2^j samples.
+  const steps = [];
+  for (let j = 24; j >= 0; j--) {
+    steps.push({ colX: 96 * 2 ** j, level: steps.length, m: 1 });
+    steps.push({ colX: 64 * 2 ** j, level: steps.length, m: 1 });
+  }
+
+  it("fills nine tenths of the width with at most 13 buckets a column", () => {
+    // From 520 samples a column up: shorter series are read raw by the viewer.
+    let worst = 1;
+    for (let need = 520; need < 64 * 2 ** 24; need *= 1.0003) {
+      const best = fitStep(steps, need);
+      expect(best.m * best.step.colX).toBeGreaterThanOrEqual(need);
+      expect(best.m).toBeLessThanOrEqual(13);
+      worst = Math.min(worst, best.fill);
+    }
+    expect(worst).toBeGreaterThanOrEqual(0.9);
+  });
+
+  it("takes the fewest buckets that fill the width, and one when a level fits", () => {
+    expect(fitStep(steps, 64 * 1024)).toMatchObject({ m: 1, fill: 1 });
+    expect(fitStep(steps, 96 * 512 * 0.95)).toMatchObject({ m: 1, good: true });
+    // 50,000 samples a column: 9 × 6,144 = 55,296 is the first to reach 90%.
+    const best = fitStep(steps, 50_000);
+    expect(best.m).toBe(9);
+    expect(best.step.colX).toBe(6144);
+    expect(best.fill).toBeCloseTo(0.904, 3);
+  });
+
+  it("returns the fullest choice when none reaches nine tenths, and null without levels", () => {
+    const best = fitStep(steps, 65);
+    expect(best).toMatchObject({ m: 1, good: false });
+    expect(best.step.colX).toBe(96);
+    expect(fitStep([{ colX: 48, level: -1, m: 1 }], 65)).toBeNull();
   });
 });

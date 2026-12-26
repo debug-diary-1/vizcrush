@@ -173,7 +173,12 @@ A worker entry that builds its session with `index: true` needs nothing else. To
 installTimeSeriesWorkerHost(self);
 
 // main.ts
-await client.create({ capacity: 20_000_000, maxOutputPoints: 16_002, pointsPerPixel: 4, index: true });
+await client.create({
+  capacity: 20_000_000,
+  maxOutputPoints: 16_002,
+  pointsPerPixel: 4,
+  index: true,
+});
 await client.load(timestamps, values, { transfer: true });
 ```
 

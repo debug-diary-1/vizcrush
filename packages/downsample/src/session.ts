@@ -156,10 +156,7 @@ function indexBlockSize(index: TimeSeriesSessionOptions["index"]): number | null
   if (index === null || typeof index !== "object") {
     throw new TypeError("index must be a boolean or an index options object");
   }
-  const blockSize = positiveInteger(
-    index.blockSize ?? DEFAULT_INDEX_BLOCK_SIZE,
-    "index.blockSize",
-  );
+  const blockSize = positiveInteger(index.blockSize ?? DEFAULT_INDEX_BLOCK_SIZE, "index.blockSize");
   return 2 ** Math.ceil(Math.log2(blockSize));
 }
 
@@ -267,7 +264,7 @@ function findColumnBounds(
           }
           while (low < high) {
             const middle = low + Math.floor((high - low) / 2);
-            if (x[middle < headLength ? start + middle : middle - headLength] <= edge) {
+            if (x[middle < headLength ? start + middle : middle - headLength] < edge) {
               low = middle + 1;
             } else {
               high = middle;

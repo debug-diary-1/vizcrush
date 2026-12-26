@@ -312,6 +312,26 @@ function buckets(
   return out;
 }
 
+/** Spec 2.3, literally: every `c_p`, then the smallest `p` that reaches the last one that fits. */
+function expectedD0(
+  x: Float64Array,
+  origin: number,
+  span: number,
+  limit: number,
+): number | undefined {
+  const counts: number[] = [];
+  for (let p = 1; p <= 52 && span > 0; p++) {
+    counts[p] = buckets(x, origin, span / 2 ** p).length;
+    // c_p only grows, and cannot pass the number of points: keep big inputs fast.
+    if (counts[p] > limit || counts[p] === x.length) break;
+  }
+  let largest = 0;
+  for (let p = 1; p < counts.length; p++) if (counts[p] <= limit) largest = p;
+  if (largest === 0) return undefined;
+  const smallest = counts.findIndex((c) => c === counts[largest]);
+  return span / 2 ** smallest;
+}
+
 describe("buildChartFile, explicit", () => {
   for (const dtype of Object.keys(DTYPES) as DtypeName[]) {
     test(`${dtype}: D0 rule, ladder, records and directories`, () => {
@@ -348,15 +368,11 @@ describe("buildChartFile, explicit", () => {
         );
         expectLayout(bytes, header, view.getUint32(12, true));
 
-        // D0 = span / 2^p for the largest p in 1…52 with c_p <= ceil(n / 64).
+        // P is the largest p in 1…52 with c_p <= ceil(n / 64); D0 = span / 2^p
+        // for the smallest p with c_p = c_P.
         const origin = n ? x[0] : 0;
         const span = n ? x[n - 1] - x[0] : 0;
-        let d0: number | undefined;
-        for (let p = 1; p <= 52 && span > 0; p++) {
-          const d = span / 2 ** p;
-          if (buckets(x, origin, d).length <= Math.ceil(n / 64)) d0 = d;
-          else if (n > 5000) break; // c_p only grows; keep the big case fast
-        }
+        const d0 = expectedD0(x, origin, span, Math.ceil(n / 64));
         const widths: number[] = [];
         if (d0 !== undefined) {
           for (let j = 0; j < 60; j++) {
@@ -401,6 +417,35 @@ describe("buildChartFile, explicit", () => {
       }
     });
   }
+
+  test("many points per x: the ladder stops where every x has its own bucket", () => {
+    // 200 timestamps, 1,000 points each. Every p from 8 up gives 200 buckets,
+    // far below ceil(n / 64); D0 is the first width that separates them.
+    const n = 200_000;
+    const x = Float64Array.from({ length: n }, (_, i) => 1.7e12 + Math.floor(i / 1000));
+    const y = Int16Array.from({ length: n }, (_, i) => (i * 37) % 1000);
+    const { header } = parse(buildChartFile({ x, y }));
+    const finest = header.levels[header.levels.length - 1];
+    expect(finest.bucket).toBe(199 / 256);
+    expect(finest.records).toBe(200);
+    expect(finest.bucket).toBe(expectedD0(x, x[0], 199, Math.ceil(n / 64)));
+    // 199/256 * 2^j up to 199, and 1.5 times that up to 149.25: 9 + 8 widths.
+    expect(header.levels.length).toBe(17);
+    expect(header.levels[0].bucket).toBe(199);
+
+    // Uneven spacing: the gaps between timestamps shrink towards the start.
+    const uneven = Float64Array.from(
+      { length: n },
+      (_, i) => 1.7e12 + Math.floor(i / 100) ** 2 / 1024,
+    );
+    const second = parse(buildChartFile({ x: uneven, y })).header;
+    const span = uneven[n - 1] - uneven[0];
+    const d0 = second.levels[second.levels.length - 1].bucket;
+    expect(d0).toBe(expectedD0(uneven, uneven[0], span, Math.ceil(n / 64)));
+    expect(second.levels[second.levels.length - 1].records).toBe(2000);
+    expect(buckets(uneven, uneven[0], d0 * 2).length).toBeLessThan(2000);
+    expect(second.levels.length).toBeLessThan(60);
+  });
 
   test("zero span: no levels", () => {
     const { header } = parse(

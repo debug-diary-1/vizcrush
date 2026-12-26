@@ -61,8 +61,9 @@ function reference(
   let previous = 0;
   for (const index of visible) {
     const { x } = retained[index];
+    // The last column takes every point no earlier column claims.
     let column = columns - 1;
-    for (let j = resumeEdges ? previous : 0; j < columns; j += 1) {
+    for (let j = resumeEdges ? previous : 0; j < columns - 1; j += 1) {
       if (edges[j] <= x && x < edges[j + 1]) {
         column = j;
         break;
@@ -262,9 +263,7 @@ describe("TimeSeriesSession with index", () => {
     expect(() => new TimeSeriesSession({ ...base, index: { blockSize: 0 } })).toThrow(
       /index.blockSize/,
     );
-    expect(() => new TimeSeriesSession({ ...base, index: { blockSize: 2.5 } })).toThrow(
-      RangeError,
-    );
+    expect(() => new TimeSeriesSession({ ...base, index: { blockSize: 2.5 } })).toThrow(RangeError);
     expect(() => new TimeSeriesSession({ ...base, index: {} })).not.toThrow();
     expect(() => new TimeSeriesSession({ ...base, index: { blockSize: 1 } })).not.toThrow();
     expect(() => new TimeSeriesSession({ ...base, index: { blockSize: 100_000 } })).not.toThrow();
@@ -643,9 +642,7 @@ describe("TimeSeriesSession with index", () => {
     expect(() => indexed.append(new Float64Array([1]), new Float64Array([-99]))).toThrow(
       /last retained timestamp/,
     );
-    expect(() => indexed.append(new Float64Array([10]), new Float64Array([NaN]))).toThrow(
-      /finite/,
-    );
+    expect(() => indexed.append(new Float64Array([10]), new Float64Array([NaN]))).toThrow(/finite/);
     expect(() => indexed.load(new Float64Array([0, 2, 1]), new Float64Array([-99, 0, 0]))).toThrow(
       /nondecreasing/,
     );

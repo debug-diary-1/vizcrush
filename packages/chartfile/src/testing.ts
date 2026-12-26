@@ -22,6 +22,8 @@ export interface BruteLevel {
   anchorOf: (i: number) => number;
   /** Whether the bucket of point `i` reaches the left edge `lo` of a viewport (uniform: `(k+1) * S > lo`; explicit: `xLast >= lo`). */
   reaches: (i: number, lo: number) => boolean;
+  /** Where the bucket of point `i` ends (uniform: its last sample index; explicit: its `xLast`). */
+  lastOf: (i: number) => number;
 }
 
 export function uniformX(count: number, start: number, step: number): Float64Array {
@@ -119,15 +121,44 @@ export function bruteApproximate(series: Series, level: BruteLevel, edges: numbe
   });
 }
 
+/** The column of a point by the edges of 3.2: the last `j` with `edges[j] <= value`, kept inside the viewport. */
+export function columnClamped(edges: number[], value: number): number {
+  let lo = 0;
+  let hi = edges.length - 1;
+  // Invariant: edges[j] <= value for j < lo, edges[j] > value for j >= hi.
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (edges[mid] <= value) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.min(Math.max(lo - 1, 0), edges.length - 2);
+}
+
 /**
- * Spec 3.3: the level an approximate answer uses for column width `c`, or -1
- * when none is fine enough and the answer must be raw.
+ * Spec 3.3: the level an approximate answer uses for column width `c` (the
+ * coarsest with `bucket <= c / 4`, else the finest), or -1 when the viewport
+ * must be answered raw: the file has no levels, or a drawn bucket of that
+ * level reaches more than one column past the one it starts in.
  */
-export function approximateLevel(levels: { bucket: number }[], c: number): number {
-  const coarsest = levels.findIndex((l) => l.bucket <= c / 4);
-  if (coarsest >= 0) return coarsest;
-  const finest = levels.length - 1;
-  return finest >= 0 && levels[finest].bucket <= c ? finest : -1;
+export function approximateLevel(
+  levels: { bucket: number }[],
+  c: number,
+  count: number,
+  edges: number[],
+  levelOf: (bucket: number) => BruteLevel,
+): number {
+  let index = levels.findIndex((l) => l.bucket <= c / 4);
+  if (index < 0) index = levels.length - 1;
+  if (index < 0) return -1;
+  const level = levelOf(levels[index].bucket);
+  const lo = edges[0];
+  const hi = edges[edges.length - 1];
+  for (let i = 0; i < count; i++) {
+    const anchor = level.anchorOf(i);
+    if (!(anchor < hi) || !level.reaches(i, lo)) continue;
+    if (columnClamped(edges, level.lastOf(i)) - columnClamped(edges, anchor) > 1) return -1;
+  }
+  return index;
 }
 
 /** Spec 3.4. */
@@ -146,12 +177,13 @@ export function polyline(c: Columns): { x: number[]; y: number[] } {
   return { x, y };
 }
 
-/** Bucket functions of a uniform level of size `S`. */
-export function uniformLevel(size: number): BruteLevel {
+/** Bucket functions of a uniform level of size `S` over `count` samples. */
+export function uniformLevel(size: number, count = Infinity): BruteLevel {
   return {
     bucketOf: (i) => Math.floor(i / size),
     anchorOf: (i) => Math.floor(i / size) * size,
     reaches: (i, lo) => (Math.floor(i / size) + 1) * size > lo,
+    lastOf: (i) => Math.min((Math.floor(i / size) + 1) * size, count) - 1,
   };
 }
 
@@ -168,7 +200,12 @@ export function explicitLevel(x: Float64Array, origin: number, d: number): Brute
   for (let i = x.length - 1; i >= 0; i--) {
     last[i] = i + 1 < x.length && bucketOf(i) === bucketOf(i + 1) ? last[i + 1] : x[i];
   }
-  return { bucketOf, anchorOf: (i) => anchor[i], reaches: (i, lo) => last[i] >= lo };
+  return {
+    bucketOf,
+    anchorOf: (i) => anchor[i],
+    reaches: (i, lo) => last[i] >= lo,
+    lastOf: (i) => last[i],
+  };
 }
 
 /** A `ByteSource` over memory that records every read. */

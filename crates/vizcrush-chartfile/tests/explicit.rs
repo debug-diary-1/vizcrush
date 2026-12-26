@@ -172,28 +172,85 @@ fn golden_header_and_d0_rule() {
 }
 
 #[test]
-fn d0_is_the_largest_p_whose_bucket_count_fits() {
+fn d0_is_the_widest_width_that_separates_as_much_as_the_finest_that_fits() {
     for (n, seed) in [(300usize, 1u32), (5000, 2), (20_000, 3)] {
         let xs = bursty_x(n, seed);
         let origin = xs[0];
         let span = xs[n - 1] - origin;
         let limit = (n as u64).div_ceil(64);
+        let count = |p: u32| reference_bucket_count(&xs, origin, span / (1u64 << p) as f64);
+        // P: the largest p whose bucket count fits.
+        let top = (1..=52)
+            .take_while(|p| count(*p) <= limit)
+            .last()
+            .expect("levels");
         let d0 = reference_d0(&xs, 64).expect("levels");
         let p = (span / d0).log2().round() as u32;
         assert_eq!(d0, span / (1u64 << p) as f64);
-        assert!(reference_bucket_count(&xs, origin, d0) <= limit);
-        // No finer power-of-two width fits.
-        for q in p + 1..=52 {
-            assert!(
-                reference_bucket_count(&xs, origin, span / (1u64 << q) as f64) > limit,
-                "n={n} q={q}"
-            );
-        }
+        // D0 has as many buckets as P, and no wider power-of-two width does.
+        assert!(p <= top, "n={n}");
+        assert_eq!(count(p), count(top), "n={n}");
+        assert!(p == 1 || count(p - 1) < count(top), "n={n}");
         let ys = series(n, seed, Dtype::F64);
         let file = explicit_file(&xs, &ys, Dtype::F64, &BuildOptions::default());
         let finest = open(&file).header().levels.last().unwrap().bucket;
         assert_eq!(finest, d0, "n={n}");
     }
+}
+
+#[test]
+fn many_points_per_x_do_not_inflate_the_ladder() {
+    // 10,000 points on 20 distinct x (0, 1, …, 19): ceil(n / 64) = 157 buckets
+    // are allowed and every p up to 52 gives 20, so P = 52. The widest width
+    // that still separates all 20 values is span / 2^5 = 19 / 32 (19 / 16 puts
+    // x = 0 and x = 1 together).
+    let xs: Vec<f64> = (0..10_000).map(|i| f64::from(i / 500)).collect();
+    let ys = series(xs.len(), 61, Dtype::I32);
+    assert_eq!(reference_d0(&xs, 64), Some(0.59375));
+    let file = explicit_file(&xs, &ys, Dtype::I32, &BuildOptions::default());
+    check_file(&xs, &ys, Dtype::I32, &file, "20 distinct x");
+    let mut reader = open(&file);
+    let buckets: Vec<f64> = reader.header().levels.iter().map(|l| l.bucket).collect();
+    // 19/32 * 2^j for j = 0..5 and 57/64 * 2^j for j = 0..4, coarsest first.
+    assert_eq!(
+        buckets,
+        [19.0, 14.25, 9.5, 7.125, 4.75, 3.5625, 2.375, 1.78125, 1.1875, 0.890625, 0.59375]
+    );
+    // A bucket whose points share one x never forces a raw answer: 500 points
+    // per x, 10 columns per unit of x, raw limit 0.
+    let view = reader.view(0.0, 20.0, 200, Some(0)).unwrap();
+    assert_eq!(view.mode, ViewMode::Approximate);
+    assert_eq!(view.columns.count.iter().sum::<u64>(), 10_000);
+    assert_eq!(view.columns.count[0], 500);
+    assert_eq!(view.columns.count[1], 0);
+
+    // The fixture with about 99% repeated x: far fewer distinct x than n / 64.
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    write_fixture(FixtureKind::ExplicitDupF64, 40_000, 5, &mut x, &mut y).unwrap();
+    let decode = |raw: &[u8]| -> Vec<f64> {
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect()
+    };
+    let (xs, ys) = (decode(&x), decode(&y));
+    let distinct = 1 + xs.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!(distinct < 40_000 / 64, "{distinct} distinct x");
+    let mut file = Vec::new();
+    build_explicit(
+        &mut Cursor::new(x),
+        &mut Cursor::new(y),
+        Dtype::F64,
+        &BuildOptions::default(),
+        &mut file,
+    )
+    .unwrap();
+    check_file(&xs, &ys, Dtype::F64, &file, "duplicate fixture");
+    let header = open(&file).header().clone();
+    assert!(header.levels.len() < 40, "{} levels", header.levels.len());
+    assert_eq!(header.levels.last().unwrap().records, distinct as u64);
 }
 
 #[test]

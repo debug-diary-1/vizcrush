@@ -7,6 +7,12 @@ export interface ByteSource {
    * file. The returned array may be a view; callers must not modify it.
    */
   read(offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
+  /**
+   * Optional: what the source really moved, when that differs from what was
+   * asked of it. `httpSource` reports here that a host ignored `Range` and
+   * sent the whole file. A source without it moved exactly the bytes read.
+   */
+  transferred?(): { wholeFile: boolean; bytesDownloaded: number };
 }
 
 /** Bytes requested by the size probe; the first `read` is served from it. */
@@ -23,6 +29,8 @@ export function httpSource(url: string, init?: RequestInit): ByteSource {
   let head: Uint8Array | undefined;
   let total: number | undefined;
   let probe: Promise<void> | undefined;
+  /** Bytes of every response body received, whatever was asked for. */
+  let bytesDownloaded = 0;
 
   const request = async (
     offset: number,
@@ -36,6 +44,7 @@ export function httpSource(url: string, init?: RequestInit): ByteSource {
     if (response.status === 200) {
       whole = new Uint8Array(await response.arrayBuffer());
       total = whole.length;
+      bytesDownloaded += whole.length;
       return whole.subarray(offset, offset + length);
     }
     if (response.status === 416 && range) {
@@ -47,7 +56,9 @@ export function httpSource(url: string, init?: RequestInit): ByteSource {
       throw new Error(`vzc: HTTP ${response.status} ${response.statusText} for ${url}`);
     }
     if (range) total = Number(range[1]);
-    return new Uint8Array(await response.arrayBuffer());
+    const body = new Uint8Array(await response.arrayBuffer());
+    bytesDownloaded += body.length;
+    return body;
   };
 
   const size = async (): Promise<number> => {
@@ -88,6 +99,7 @@ export function httpSource(url: string, init?: RequestInit): ByteSource {
       }
       return request(offset, length, signal);
     },
+    transferred: () => ({ wholeFile: whole !== undefined, bytesDownloaded }),
   };
 }
 

@@ -789,7 +789,9 @@ fn scan_x<R: Read + Seek>(x: &mut R, n: u64, base: u64) -> Result<XScan> {
             }
             prev = v;
             if fast {
-                let k = ((v - first) / d52).floor() as u64;
+                // x never drops below x_0, so the quotient is not negative and
+                // the cast (which truncates) is its floor.
+                let k = ((v - first) / d52) as u64;
                 if k != prev_k {
                     let top = 63 - (k ^ prev_k).leading_zeros() as i64;
                     let p = (52 - top).clamp(1, 52) as usize;
@@ -812,21 +814,30 @@ fn scan_x<R: Read + Seek>(x: &mut R, n: u64, base: u64) -> Result<XScan> {
     }
     x.seek(SeekFrom::Start(0))?;
 
+    if fast {
+        // Turn first-difference tallies into bucket counts.
+        let mut c = 1u64;
+        for p in 1..=52 {
+            c += changes[p];
+            counts[p] = c;
+            widths[p] = span / (1u64 << p) as f64;
+        }
+    }
+    // P is the largest p whose bucket count fits (the search stops at the
+    // first p that fails); D0 is the widest width with as many buckets as P.
     let limit = n.div_ceil(base);
     let mut d0 = None;
-    if fast {
-        let mut c = 1u64;
-        for (p, change) in changes.iter().enumerate().skip(1) {
-            c += change;
-            if c <= limit {
-                d0 = Some(span / (1u64 << p) as f64);
-            }
-        }
-    } else if span > 0.0 {
+    if span > 0.0 {
+        let mut top = 0usize;
         for p in 1..=52 {
             if widths[p] > 0.0 && counts[p] <= limit {
-                d0 = Some(widths[p]);
+                top = p;
+            } else {
+                break;
             }
+        }
+        if let Some(p) = (1..=top).find(|p| counts[*p] == counts[top]) {
+            d0 = Some(widths[p]);
         }
     }
     Ok(XScan {
@@ -904,8 +915,10 @@ fn explicit_levels<T: Sample, RX: Read, RY: Read>(
             }
             if let Some((a, b)) = &mut chains {
                 let offset = xv - origin;
-                a.point((offset / da).floor() as u64, xv, index, yv);
-                b.point((offset / db).floor() as u64, xv, index, yv);
+                // origin is x_0 and x never decreases, so the quotients are not
+                // negative and the casts (which truncate) are their floors.
+                a.point((offset / da) as u64, xv, index, yv);
+                b.point((offset / db) as u64, xv, index, yv);
             }
             index += 1;
         }

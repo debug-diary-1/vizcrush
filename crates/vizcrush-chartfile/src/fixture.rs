@@ -33,6 +33,9 @@ pub enum FixtureKind {
     UniformF64,
     /// `f64` random walk over an `x` column with bursts and gaps.
     ExplicitF64,
+    /// `f64` random walk over integer `x` where about 99% of the points
+    /// repeat the previous `x` (far fewer distinct `x` than `n / 64`).
+    ExplicitDupF64,
 }
 
 impl FixtureKind {
@@ -41,12 +44,13 @@ impl FixtureKind {
             "uniform-i32" => Some(FixtureKind::UniformI32),
             "uniform-f64" => Some(FixtureKind::UniformF64),
             "explicit-f64" => Some(FixtureKind::ExplicitF64),
+            "explicit-dup-f64" => Some(FixtureKind::ExplicitDupF64),
             _ => None,
         }
     }
 
     pub fn has_x(self) -> bool {
-        self == FixtureKind::ExplicitF64
+        matches!(self, FixtureKind::ExplicitF64 | FixtureKind::ExplicitDupF64)
     }
 }
 
@@ -61,7 +65,7 @@ fn round_half_up(v: f64) -> f64 {
 }
 
 /// Write `count` points as headerless little-endian columns. `x` is written
-/// only for [`FixtureKind::ExplicitF64`].
+/// only for the explicit kinds.
 pub fn write_fixture<WX: Write, WY: Write>(
     kind: FixtureKind,
     count: u64,
@@ -93,6 +97,17 @@ pub fn write_fixture<WX: Write, WY: Write>(
                 let u = rng.next_f64();
                 let u2 = rng.next_f64();
                 position += if u < 0.02 { 1000.0 * u2 } else { u2 };
+                let u3 = rng.next_f64();
+                walk += u3 - 0.5;
+                xbuf.extend_from_slice(&position.to_le_bytes());
+                ybuf.extend_from_slice(&walk.to_le_bytes());
+            }
+            FixtureKind::ExplicitDupF64 => {
+                let u = rng.next_f64();
+                let u2 = rng.next_f64();
+                if u >= 0.99 {
+                    position += 1.0 + (20.0 * u2).floor();
+                }
                 let u3 = rng.next_f64();
                 walk += u3 - 0.5;
                 xbuf.extend_from_slice(&position.to_le_bytes());

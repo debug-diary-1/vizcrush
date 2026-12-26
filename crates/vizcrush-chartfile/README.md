@@ -44,6 +44,7 @@ vzc query seismic.vzc --x-min A --x-max B --width W [--raw-limit N]
 vzc query seismic.vzc --level L --first-bucket K --buckets-per-column M --width W
 vzc verify seismic.vzc [--viewports 100] [--seed 1] [--base 64 | --any-ladder]
 vzc fixture --kind uniform-i32 --count 1000000 --seed 7 --out-prefix /tmp/fx
+            # kinds: uniform-i32, uniform-f64, explicit-f64, explicit-dup-f64
 ```
 
 - `build` options: `--dtype i16|i32|f32|f64` (CSV default `f64`), `--base 64`
@@ -57,7 +58,10 @@ vzc fixture --kind uniform-i32 --count 1000000 --seed 7 --out-prefix /tmp/fx
   where `level` indexes the header's `levels` (0 is the coarsest).
 - `query` prints `{"mode":"aligned|raw|approximate","exact":bool,"x":[…],"y":[…]}`,
   the canonical polyline of §3.4, with numbers written as `JSON.stringify`
-  writes them.
+  writes them. An `x` interval is answered raw when it holds at most
+  `--raw-limit` points (default `64 * width`), when the file has no levels, or
+  when a bucket of the chosen level would span more than two columns;
+  otherwise approximate.
 - `verify` re-derives every level record and directory entry from the raw
   columns by definition, checks the header extremes and (unless
   `--any-ladder`) that the ladder is the default one for `--base`, then
@@ -112,14 +116,15 @@ Explicit mode reads `x` once to validate it and to apply the `D0` rule: with
 `k = floor((x - x_0) / (span / 2^52))`, the bucket index at `span / 2^p` is
 `k >> (52 - p)`, because dividing by a power-of-two multiple scales the IEEE
 quotient exactly, so one division per point counts the buckets of all 52
-candidate widths. The second pass drives the two chains `D0 * 2^j` and
+candidate widths. `D0` is then the widest of those widths that has as many
+buckets as the finest one that fits in `ceil(n / base)`. The second pass drives the two chains `D0 * 2^j` and
 `1.5 * D0 * 2^j` from two divisions per point in the same way. (When
 `span / 2^52` is subnormal the counts are taken width by width instead.)
 
 ## Fixtures
 
-`vzc fixture` writes deterministic raw columns (`P.y`, and `P.x` for
-`explicit-f64`) that another implementation can reproduce. The generator is
+`vzc fixture` writes deterministic raw columns (`P.y`, and `P.x` for the
+explicit kinds) that another implementation can reproduce. The generator is
 mulberry32 with the 32-bit `--seed` as its state:
 
 ```rust
@@ -141,6 +146,7 @@ towards +∞). Draws happen in exactly the order written, once per point, for
 | `uniform-i32` | `P.y` (`i32`) | `a = u()`; `v = round(1000 * sin(i / 50) + 400 * (a - 0.5))`; `spike = next() % 5000 == 0`; `y_i = spike ? 30000 : v` |
 | `uniform-f64` | `P.y` (`f64`) | `w += u() - 0.5` starting from `w = 0`; `y_i = w` (the value after the step) |
 | `explicit-f64` | `P.x`, `P.y` (`f64`) | `a = u()`; `b = u()`; `x += a < 0.02 ? 1000 * b : b` starting from `x = 1.7e12`; `c = u()`; `w += c - 0.5` starting from `w = 0`; the point is `(x, w)` (both after their steps) |
+| `explicit-dup-f64` | `P.x`, `P.y` (`f64`) | `a = u()`; `b = u()`; `if (a >= 0.99) x += 1 + floor(20 * b)` starting from `x = 1.7e12`; `c = u()`; `w += c - 0.5` starting from `w = 0`; the point is `(x, w)`. About 99% of the points repeat the previous `x`, so there are far fewer distinct `x` than `n / 64` |
 
 `sin` is the platform's: two math libraries can differ in the last bit, which
 can flip a rounded `uniform-i32` sample. For byte-for-byte comparisons between

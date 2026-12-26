@@ -6,6 +6,14 @@ export interface Cost {
   bytesFetched: number;
 }
 
+/** Cumulative cost of a cache, and what the source moved to serve it. */
+export interface Stats extends Cost {
+  /** The source holds the whole file in memory (a host answered a range request with 200). */
+  wholeFile: boolean;
+  /** Bytes the source really moved; `bytesFetched` unless the source says otherwise. */
+  bytesDownloaded: number;
+}
+
 /** One range request in flight, covering whole blocks from `start`. */
 interface Pending {
   start: number;
@@ -33,7 +41,7 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
  */
 export class BlockCache {
   /** Cumulative cost of every request made through this cache. */
-  readonly stats: Cost = { requests: 0, bytesFetched: 0 };
+  readonly stats: Stats = { requests: 0, bytesFetched: 0, wholeFile: false, bytesDownloaded: 0 };
   private readonly blocks = new Map<number, Uint8Array>();
   private readonly pending = new Map<number, Pending>();
   private cachedBytes = 0;
@@ -136,6 +144,9 @@ export class BlockCache {
       }
       this.stats.bytesFetched += length;
       cost.bytesFetched += length;
+      const moved = this.source.transferred?.();
+      this.stats.wholeFile = moved?.wholeFile ?? false;
+      this.stats.bytesDownloaded = moved ? moved.bytesDownloaded : this.stats.bytesFetched;
       const out: Uint8Array[] = [];
       for (let b = from; b < to; b++) {
         const view = bytes.subarray((b - from) * size, (b - from + 1) * size);

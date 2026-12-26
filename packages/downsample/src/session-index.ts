@@ -233,9 +233,10 @@ export class RingMinMaxIndex {
   scan(y: Float64Array, from: number, to: number): void {
     const blockSize = this.#blockSize;
     const counts = this.#levelCount;
+    const blocks = counts[0];
     const firstBlock = Math.ceil(from * this.#blocksPerSlot) | 0;
     // The last block may be short; it is whole when the range reaches the end.
-    const endBlock = to === this.#capacity ? counts[0] : Math.floor(to * this.#blocksPerSlot) | 0;
+    const endBlock = to === this.#capacity ? blocks : Math.floor(to * this.#blocksPerSlot) | 0;
 
     if (firstBlock >= endBlock) {
       // No whole block inside the range: read it all.

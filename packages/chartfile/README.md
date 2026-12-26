@@ -46,6 +46,19 @@ console.log(view.mode, view.exact, view.requests, view.bytesFetched);
 A cross-origin server must expose `Content-Range` (`Access-Control-Expose-Headers`); without it the
 reader spends one extra `HEAD` request to learn the file size.
 
+`file.stats` counts since `open`:
+
+| Field             | Meaning                                                                                     |
+| ----------------- | ------------------------------------------------------------------------------------------- |
+| `requests`        | Reads the reader asked of the source (cache misses).                                        |
+| `bytesFetched`    | Bytes those reads returned.                                                                 |
+| `bytesDownloaded` | Bytes that really came over the network. Equal to `bytesFetched` unless the host sent more. |
+| `wholeFile`       | `true` once a host has answered a range request with 200: the whole file is then in memory. |
+
+A host that ignores `Range` still works, but costs one download of the whole file; `wholeFile` and
+`bytesDownloaded` are how a page can tell. A `ByteSource` of your own may report the same through an
+optional `transferred()` method.
+
 ## Viewports
 
 `view(viewport, options?)` answers in one of three ways and says which in `mode`:
@@ -53,9 +66,9 @@ reader spends one extra `HEAD` request to learn the file size.
 - `aligned`: the viewport names a level and whole buckets (what `snap` returns). Exact.
 - `raw`: the viewport holds at most `rawLimit` points (default `64 * width`), which are fetched and
   reduced for any column boundaries. Exact.
-- `approximate`: anything else, when a level has buckets no wider than a column. Whole buckets of one
-  level: no point is lost, and each is drawn in its own pixel column or the one to its left. When no
-  level is that fine the answer is `raw`, whatever `rawLimit` is.
+- `approximate`: anything else. Whole buckets of one level: no point is lost, and each is drawn in
+  its own pixel column or the one to its left. If a bucket would reach further than that, the answer
+  is `raw` instead, whatever `rawLimit` is.
 
 "Exact" means identical pixels to drawing the raw points as a one-pixel line without anti-aliasing.
 The result also carries the per-column `first`, `last`, `min`, `max`, `xFirst`, `xLast` and `count`,

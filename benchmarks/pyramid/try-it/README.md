@@ -36,7 +36,7 @@ node benchmarks/pyramid/try-it/build.mjs --data <dir with seismic-10m.i32 and se
 
 The page must be served over HTTP (module scripts do not load from `file://`). The container needs a height: the viewer gives it 460px unless the page sets one, and fills whatever it gets. It adds the class `vzc-root` to the container and replaces its children.
 
-The host does not have to support `Range`. If it answers a range request with `200` and the whole file, the reader keeps the body and serves every later read from memory: the chart works the same, at the cost of downloading the file once. In that case the HUD's request and byte counts are the reader's own (what it would have asked for), not what was downloaded.
+The host does not have to support `Range`. If it answers a range request with `200` and the whole file, the reader keeps the body and serves every later read from memory: the chart works the same, at the cost of downloading the file once. The HUD then says so: **this view** reads "from memory" and the total reads "whole file downloaded once" with the bytes that crossed the network (`stats.wholeFile`, `stats.bytesDownloaded`).
 
 ### Options
 
@@ -76,7 +76,7 @@ The host does not have to support `Range`. If it answers a range request with `2
 | `chartfile`             | The reader module (`ChartFile`, `httpSource`, `blobSource`, `bufferSource`, `buildChartFile`) |
 | `destroy()`             | Cancel requests, remove listeners and empty the container                                     |
 
-`stats` holds `columns`, `pointsInView`, `totalPoints`, `mode` (`aligned`, `raw` or `approximate`), `exact`, `pending` (an exact answer is on its way), `level`, `xMin`, `xMax`, `answerMs`, `lastRequests`, `lastBytes`, `lastFromMemory`, `totalRequests`, `totalBytes`, `fps` and `firstPaintMs`.
+`stats` holds `columns`, `pointsInView`, `totalPoints`, `mode` (`aligned`, `raw` or `approximate`), `exact`, `pending` (an exact answer is on its way), `level`, `xMin`, `xMax`, `answerMs`, `lastRequests`, `lastBytes`, `lastFromMemory`, `totalRequests`, `totalBytes`, `wholeFile`, `bytesDownloaded`, `fps` and `firstPaintMs`. `totalBytes` counts the bytes the reader asked for. When the host ignored `Range`, `wholeFile` is true and `bytesDownloaded` is what crossed the network (the size of the file); the HUD then says "whole file downloaded once" in place of the total.
 
 ### Events
 

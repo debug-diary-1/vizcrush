@@ -600,6 +600,7 @@ impl<S: Source> Reader<S> {
                 self.uniform_records(aligned.level, r0, r1, |k, piece| {
                     let j = ((i128::from(k) - k0) / m) as usize;
                     columns.add(j, piece);
+                    true
                 })?;
             }
             Mode::Explicit => {
@@ -626,9 +627,11 @@ impl<S: Source> Reader<S> {
         Ok(self.finish(ViewMode::Aligned, Some(aligned.level), columns, before))
     }
 
-    /// Answer an arbitrary viewport: from the raw points when it holds at most
-    /// `raw_limit` of them (default `64 * width`) or no level is fine enough
-    /// (§3.2), otherwise from whole buckets of one level (§3.3).
+    /// Answer an arbitrary viewport (§3.2, §3.3). The answer is raw when the
+    /// viewport holds at most `raw_limit` points (default `64 * width`), when
+    /// the file has no levels, or when a bucket of the chosen level would
+    /// reach past the column after the one it starts in; otherwise it is
+    /// approximate, from whole buckets of one level.
     pub fn view(
         &mut self,
         x_min: f64,
@@ -639,7 +642,6 @@ impl<S: Source> Reader<S> {
         self.check_viewport(x_min, x_max, width)?;
         let raw_limit = raw_limit.unwrap_or(64 * width);
         let before = (self.requests, self.bytes);
-        let mut columns = Columns::new(width as usize);
         let n = self.header.count;
         match self.header.x {
             XInfo::Uniform { start, step } => {
@@ -661,54 +663,65 @@ impl<S: Source> Reader<S> {
                         0
                     }
                 };
-                let edge = move |j: u64| clipped(j, n);
-                let (b0, b1) = (edge(0), edge(width));
-                // Raw when the viewport is small enough or no level is fine enough.
-                let level = if b1.saturating_sub(b0) <= raw_limit {
-                    None
-                } else {
-                    self.pick_level(spc)
-                };
-                let level = if let Some(level) = level {
-                    level
-                } else {
+                let held = clipped(width, n).saturating_sub(clipped(0, n));
+                if held > raw_limit && !self.header.levels.is_empty() {
+                    let level = self.pick_level(spc / 4.0);
+                    let bucket = self.header.uniform_bucket(level);
+                    // Buckets are taken at their nominal extent [k*S, (k+1)*S), so the
+                    // edges are clipped to the level (0 … records * S), not to n.
+                    let top = self.header.levels[level].records * bucket;
+                    let edge = move |j: u64| clipped(j, top);
+                    // Every bucket overlapping the viewport: (k+1)*S > b_0 and k*S < b_width.
+                    let r0 = edge(0) / bucket;
+                    let r1 = edge(width).div_ceil(bucket);
+                    let mut columns = Columns::new(width as usize);
+                    // A bucket goes to the column where it starts; one that starts
+                    // before the viewport stays in column 0.
                     let mut j = 0u64;
                     let mut next = edge(1);
-                    let mut i = b0;
-                    while i < b1 {
-                        let end = (i + CHUNK_BYTES / 8).min(b1);
-                        let ys = self.read_y(i, end)?;
-                        for y in ys {
-                            while i >= next {
-                                j += 1;
-                                next = edge(j + 1);
-                            }
-                            columns.add(j as usize, &Piece::point(start + i as f64 * step, y));
-                            i += 1;
+                    let mut fits = true;
+                    self.uniform_records(level, r0, r1, |k, piece| {
+                        while j + 1 < width && k * bucket >= next {
+                            j += 1;
+                            next = edge(j + 1);
                         }
+                        // The bucket's last sample must lie in column j or j + 1.
+                        let last = k * bucket + piece.count - 1;
+                        if j + 2 < width && last >= edge(j + 2) {
+                            fits = false;
+                            return false;
+                        }
+                        columns.add(j as usize, piece);
+                        true
+                    })?;
+                    if fits {
+                        return Ok(self.finish(
+                            ViewMode::Approximate,
+                            Some(level),
+                            columns,
+                            before,
+                        ));
                     }
-                    return Ok(self.finish(ViewMode::Raw, None, columns, before));
-                };
-                let bucket = self.header.uniform_bucket(level);
-                // Buckets are taken at their nominal extent [k*S, (k+1)*S), so the
-                // edges are clipped to the level (0 … records * S), not to n.
-                let top = self.header.levels[level].records * bucket;
-                let edge = move |j: u64| clipped(j, top);
-                // Every bucket overlapping the viewport: (k+1)*S > b_0 and k*S < b_width.
-                let r0 = edge(0) / bucket;
-                let r1 = edge(width).div_ceil(bucket);
-                // A bucket goes to the column where it starts; one that starts
-                // before the viewport stays in column 0.
+                }
+                let edge = move |j: u64| clipped(j, n);
+                let mut columns = Columns::new(width as usize);
+                let (b0, b1) = (edge(0), edge(width));
                 let mut j = 0u64;
                 let mut next = edge(1);
-                self.uniform_records(level, r0, r1, |k, piece| {
-                    while j + 1 < width && k * bucket >= next {
-                        j += 1;
-                        next = edge(j + 1);
+                let mut i = b0;
+                while i < b1 {
+                    let end = (i + CHUNK_BYTES / 8).min(b1);
+                    let ys = self.read_y(i, end)?;
+                    for y in ys {
+                        while i >= next {
+                            j += 1;
+                            next = edge(j + 1);
+                        }
+                        columns.add(j as usize, &Piece::point(start + i as f64 * step, y));
+                        i += 1;
                     }
-                    columns.add(j as usize, piece);
-                })?;
-                Ok(self.finish(ViewMode::Approximate, Some(level), columns, before))
+                }
+                Ok(self.finish(ViewMode::Raw, None, columns, before))
             }
             XInfo::Explicit { .. } => {
                 let column_width = (x_max - x_min) / width as f64;
@@ -719,80 +732,86 @@ impl<S: Source> Reader<S> {
                 let (e0, e1) = (edge(0), edge(width));
                 let i0 = self.lower_bound_x(e0)?;
                 let i1 = self.lower_bound_x(e1)?.max(i0);
-                let level = if i1 - i0 <= raw_limit {
-                    None
-                } else {
-                    self.pick_level(column_width)
-                };
-                let level = if let Some(level) = level {
-                    level
-                } else {
+                if i1 - i0 > raw_limit && !self.header.levels.is_empty() {
+                    let level = self.pick_level(column_width / 4.0);
+                    let begin = self.directory_start(level, |x_first| x_first < e0)?;
+                    let mut columns = Columns::new(width as usize);
                     let mut j = 0u64;
                     let mut next = edge(1);
-                    let mut i = i0;
-                    while i < i1 {
-                        let end = (i + CHUNK_BYTES / 8).min(i1);
-                        let xs = self.read_x(i, end)?;
-                        let ys = self.read_y(i, end)?;
-                        for (x, y) in xs.into_iter().zip(ys) {
-                            while j + 1 < width && x >= next {
-                                j += 1;
-                                next = edge(j + 1);
-                            }
-                            columns.add(j as usize, &Piece::point(x, y));
+                    let mut fits = true;
+                    self.explicit_records(level, begin, |piece| {
+                        if piece.x_first.is_nan() || piece.x_last.is_nan() {
+                            return format_err("a level record has a NaN x");
                         }
-                        i = end;
+                        // Records overlapping the viewport: xLast >= e_0 and xFirst < e_width.
+                        if piece.x_last < e0 {
+                            return Ok(true);
+                        }
+                        if piece.x_first >= e1 {
+                            return Ok(false);
+                        }
+                        // One that starts before the viewport stays in column 0.
+                        while j + 1 < width && piece.x_first >= next {
+                            j += 1;
+                            next = edge(j + 1);
+                        }
+                        // The bucket's last point must lie in column j or j + 1.
+                        if j + 2 < width && piece.x_last >= edge(j + 2) {
+                            fits = false;
+                            return Ok(false);
+                        }
+                        columns.add(j as usize, piece);
+                        Ok(true)
+                    })?;
+                    if fits {
+                        return Ok(self.finish(
+                            ViewMode::Approximate,
+                            Some(level),
+                            columns,
+                            before,
+                        ));
                     }
-                    return Ok(self.finish(ViewMode::Raw, None, columns, before));
-                };
-                let begin = self.directory_start(level, |x_first| x_first < e0)?;
+                }
+                let mut columns = Columns::new(width as usize);
                 let mut j = 0u64;
                 let mut next = edge(1);
-                self.explicit_records(level, begin, |piece| {
-                    if piece.x_first.is_nan() || piece.x_last.is_nan() {
-                        return format_err("a level record has a NaN x");
+                let mut i = i0;
+                while i < i1 {
+                    let end = (i + CHUNK_BYTES / 8).min(i1);
+                    let xs = self.read_x(i, end)?;
+                    let ys = self.read_y(i, end)?;
+                    for (x, y) in xs.into_iter().zip(ys) {
+                        while j + 1 < width && x >= next {
+                            j += 1;
+                            next = edge(j + 1);
+                        }
+                        columns.add(j as usize, &Piece::point(x, y));
                     }
-                    // Records overlapping the viewport: xLast >= e_0 and xFirst < e_width.
-                    if piece.x_last < e0 {
-                        return Ok(true);
-                    }
-                    if piece.x_first >= e1 {
-                        return Ok(false);
-                    }
-                    // One that starts before the viewport stays in column 0.
-                    while j + 1 < width && piece.x_first >= next {
-                        j += 1;
-                        next = edge(j + 1);
-                    }
-                    columns.add(j as usize, piece);
-                    Ok(true)
-                })?;
-                Ok(self.finish(ViewMode::Approximate, Some(level), columns, before))
+                    i = end;
+                }
+                Ok(self.finish(ViewMode::Raw, None, columns, before))
             }
         }
     }
 
-    /// Level for an approximate answer with columns `column` wide (§3.3):
-    /// the coarsest with `bucket <= column / 4`, else the finest if its
-    /// `bucket <= column`, else none (the viewport is answered raw).
-    fn pick_level(&self, column: f64) -> Option<usize> {
-        let levels = &self.header.levels;
-        match levels.iter().position(|level| level.bucket <= column / 4.0) {
-            Some(level) => Some(level),
-            None => levels
-                .len()
-                .checked_sub(1)
-                .filter(|finest| levels[*finest].bucket <= column),
-        }
+    /// Level for an approximate answer (§3.3): the coarsest with
+    /// `bucket <= limit`, else the finest. The file must have levels.
+    fn pick_level(&self, limit: f64) -> usize {
+        self.header
+            .levels
+            .iter()
+            .position(|level| level.bucket <= limit)
+            .unwrap_or(self.header.levels.len().saturating_sub(1))
     }
 
-    /// Visit uniform records `[r0, r1)` in order as column pieces.
+    /// Visit uniform records `[r0, r1)` in order as column pieces, until
+    /// `visit` returns `false`.
     fn uniform_records(
         &mut self,
         level: usize,
         r0: u64,
         r1: u64,
-        mut visit: impl FnMut(u64, &Piece),
+        mut visit: impl FnMut(u64, &Piece) -> bool,
     ) -> Result<()> {
         let bucket = self.header.uniform_bucket(level);
         let n = self.header.count;
@@ -814,7 +833,9 @@ impl<S: Source> Reader<S> {
                     max: rec.max,
                     count,
                 };
-                visit(k, &piece);
+                if !visit(k, &piece) {
+                    return Ok(());
+                }
             }
             r = end;
         }

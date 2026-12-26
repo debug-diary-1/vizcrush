@@ -24,6 +24,8 @@ target/release/vzc build --y seismic.i32 --dtype i32 --start 1672531200.008393 -
 
 The chart has one pixel column per device pixel. Each wheel notch moves one step along the file's ladder of levels (1.33× or 1.5×) and each pan moves by whole columns, so the viewport on screen is always one the reader answers exactly: an aligned viewport on a stored level, or, below the finest level, the raw points. The HUD shows which, with an **exact** badge.
 
+The first view, **Whole series**, is fitted to the chart: each column holds a whole number of buckets of one level (`bucketsPerColumn` in the reader's aligned viewport), chosen so that the series fills at least 90% of the width. It is as exact as any other step.
+
 The renderer draws from the reader's per-column reduction and nothing else: one vertical run per column from its minimum to its maximum, joined to the next column by the one-pixel line between its last value and the next column's first. It fills whole device pixels and strokes no paths, so nothing is anti-aliased. `benchmarks/pyramid/viewer-raster.test.mjs` checks that this lights the same pixels as drawing every raw point and segment.
 
 While an answer is on its way the chart draws what it holds: the columns of this level it already has, over the nearest other level stretched to fit, over the whole-series picture. The badge reads **loading** until the exact picture replaces it. A frame never waits for the network.
@@ -34,13 +36,14 @@ The viewer asks for a margin beyond the window (half a window on each side for a
 
 ## Reading the HUD
 
-| Line      | Meaning                                                                                       |
-| --------- | --------------------------------------------------------------------------------------------- |
-| in view   | Points the visible columns represent, of the points in the file; the answer's mode; the badge |
-| answer    | Time from the last interaction to the exact picture on the canvas                             |
-| this view | Requests and bytes the current window needed, or "from memory"                                |
-| total     | Requests and bytes since the file was opened, prefetching included                            |
-| moving    | Frames per second over the last frames in which the view moved                                |
+| Line                       | Meaning                                                                                                                                                    |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| in view                    | Points the visible columns represent, of the points in the file; the answer's mode; the badge                                                              |
+| answer                     | Time from the last interaction to the exact picture on the canvas                                                                                          |
+| this view                  | Requests and bytes the current window needed, or "from memory"                                                                                             |
+| total                      | Requests and bytes since the file was opened, prefetching included                                                                                         |
+| whole file downloaded once | Shown in place of **total** when the host ignored `Range` and sent the whole file: the bytes that crossed the network. Every view is then read from memory |
+| moving                     | Frames per second over the last frames in which the view moved                                                                                             |
 
 ## Axis labels
 
@@ -70,4 +73,4 @@ Colours come from CSS custom properties on the container: `--vzc-bg`, `--vzc-ink
 
 - Measured in Chromium only. Firefox and WebKit are expected to work and have not been run.
 - One series per file. Explicit-`x` files open and draw; a viewport below their finest level can hold more points than the reader reads raw, and is then answered approximately and labelled so.
-- The whole-series view uses the finest level that fits the series in the window. Levels step by 1.33× or 1.5×, so the series can fill as little as two thirds of the width there.
+- The whole-series view fills at least 90% of the width, not all of it: its columns are a whole number of buckets of one level (up to 13), so that it stays exact. It costs up to 13 records per column to read, where an ordinary step costs one. A series of fewer than 600 points per column that no level fits that well is read raw for this view (all of its points, once), and then fills the width.

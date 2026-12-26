@@ -71,6 +71,27 @@ read them, and only totals per dataset family come back.
 Measured in Chromium only on the machine this was built on; Firefox and WebKit
 runs are owed.
 
+### Changes to the bar after it was set
+
+The bar above was written before any code. Three rows changed once real files
+were measured, and the original wording is kept here so the change is visible.
+
+- Row 2 originally read "approximate viewports: differing pixels that have no
+  lit pixel in the same row one column away: 0", and the format said an extreme
+  "can appear at most one pixel column to the left of its true place". The
+  referee showed that rule lost points at the left edge and moved extremes
+  several columns in bursty files. The approximate rule was rewritten (buckets
+  overlapping the viewport are drawn, a bucket that would span more than two
+  columns sends the viewport to raw) and row 2 was restated to match the bound
+  the format now gives.
+- Rows 8 and 9 hold only for uniform files with 4-byte samples. A raw viewport
+  of 8-byte samples is 2,000 × 64 × 8 bytes, just over 1 MB, and an explicit
+  file stores `x` as well. An explicit record is `24 + 4 × sizeof(dtype)` bytes,
+  so its index is larger than 25% of `y`. Both are reported as not met for
+  those files.
+- A viewport sent to raw by the approximate rule has no size limit. How often
+  that happens, and how large it gets, is reported with the scores.
+
 ## Not in scope
 
 Compression, Parquet input (a new Rust dependency: ask first), several series

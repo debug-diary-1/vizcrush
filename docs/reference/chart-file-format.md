@@ -161,12 +161,14 @@ A writer may store any set of levels. The default ladder, with base `B = 64`:
 - explicit: widths `D0 * 2^j` and `1.5 * D0 * 2^j`, keeping every width with at
   least two non-empty buckets. `origin` is `x_0`. With
   `span = x_{n-1} - x_0`, let `c_p` be the number of non-empty buckets of width
-  `span / 2^p`; `D0 = span / 2^p` for the largest `p` in `1 … 52` with
-  `c_p <= ceil(n / B)`. `c_p` never decreases with `p`, so the search stops at
-  the first `p` that fails. `span / 2^p` is one division by an exact power of
-  two; `1.5 * D0` is rounded once and then scaled by exact powers of two. If
-  `span` is zero or no such `p` exists the file has no levels and every
-  viewport is answered from the raw columns.
+  `span / 2^p`, and let `P` be the largest `p` in `1 … 52` with
+  `c_p <= ceil(n / B)`. `D0 = span / 2^p` for the smallest `p` with
+  `c_p = c_P`: halving the width further would not separate any more points,
+  which matters when many points share an `x`. `c_p` never decreases with `p`,
+  so the search for `P` stops at the first `p` that fails. `span / 2^p` is one
+  division by an exact power of two; `1.5 * D0` is rounded once and then scaled
+  by exact powers of two. If `span` is zero or no such `p` exists the file has
+  no levels and every viewport is answered from the raw columns.
 
 A writer rejects non-finite values, decreasing `x`, a uniform `step` that is
 not a positive finite number, and a series whose last `x` or whose `span`
@@ -210,14 +212,15 @@ the exact M4 reduction of the raw points and costs `width * m` records.
   `v = (xMin - origin) / D` (explicit), where `round` is `floor(v)` plus one
   when `v - floor(v) >= 0.5` (halves go up, also for negatives).
 
-A file with no levels has no aligned viewport and `snap` is an error. A request
+A file with no levels has no aligned viewport and `snap` is an error, as is any
+viewport with `xMax <= xMin`, a non-finite edge or a `width` below 1. A request
 is answered as aligned only when it names `{ level, firstBucket,
 bucketsPerColumn }`; an `x` interval that happens to coincide with one is not.
 
 ### 3.2 Raw (exact)
 
 When the viewport holds at most `rawLimit` points (default `64 * width`), or
-no level is fine enough for it (3.3), the reader fetches the raw points and reduces them
+the file has no levels, or its buckets are too wide for the columns (3.3), the reader fetches the raw points and reduces them
 itself, for any column boundaries:
 
 - uniform: `s = (xMin - start) / step`, `spc = ((xMax - xMin) / step) / width`,
@@ -237,9 +240,7 @@ holds are the ones those columns cover: samples
 Any other viewport uses whole buckets from one level and the column boundaries
 of 3.2. With `c` the column width (`spc` samples, or `(xMax - xMin) / width`):
 
-- level: the coarsest level with `bucket <= c / 4`, else the finest level if
-  its `bucket <= c`. If no level qualifies the viewport is answered raw (3.2),
-  whatever `rawLimit` is: a reader never draws buckets wider than a column.
+- level: the coarsest level with `bucket <= c / 4`, else the finest level.
 - the buckets drawn are those that overlap the viewport: uniform, buckets with
   `(k+1)*S > b_0` and `k*S < b_width`; explicit, records with `xLast >= e_0`
   and `xFirst < e_width`.
@@ -249,6 +250,14 @@ of 3.2. With `c` the column width (`spc` samples, or `(xMax - xMin) / width`):
   `[ceil(b_j / S), ceil(b_{j+1} / S))`, clipped to the level. Explicit: a record
   goes to the column `j` with `e_j <= xFirst < e_{j+1}`, or to column 0 when
   `xFirst < e_0`.
+
+A drawn bucket must not reach past the column after the one it starts in.
+Take the column of its first point and of its last point (uniform: samples
+`k*S` and `min((k+1)*S, n) - 1`; explicit: `xFirst` and `xLast`), by the edges
+of 3.2, clamping a point outside the viewport to the first or last column. If
+the two differ by more than one for any drawn bucket, the viewport is answered
+raw (3.2) instead, whatever `rawLimit` is. A bucket no wider than a column
+always passes; so does a bucket whose points share one `x`.
 
 A column's `xFirst` comes from its first bucket and its `xLast` from its last
 bucket (either can lie outside the column); its `count` is the sum of its

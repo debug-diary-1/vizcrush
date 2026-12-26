@@ -31,7 +31,12 @@ describe("open", () => {
     const source = new CountingSource(i32File(1_000_000));
     const file = await ChartFile.open(source);
     expect(source.reads).toEqual([{ offset: 0, length: 64 * KIB }]);
-    expect(file.stats).toEqual({ requests: 1, bytesFetched: 64 * KIB });
+    expect(file.stats).toEqual({
+      requests: 1,
+      bytesFetched: 64 * KIB,
+      wholeFile: false,
+      bytesDownloaded: 64 * KIB,
+    });
     expect(file.count).toBe(1_000_000);
     expect(file.header.mode).toBe("uniform");
     expect(file.header.y.dtype).toBe("i32");
@@ -462,6 +467,10 @@ describe("httpSource", () => {
     expect(Array.from(view.y)).toEqual(Array.from(local.y));
     await file.view({ xMin: 200_000, xMax: 201_000, width: 100 });
     expect(calls.length).toBe(2);
+    // Ranges honoured: what came over the network is what the reader read.
+    expect(file.stats.wholeFile).toBe(false);
+    expect(file.stats.bytesDownloaded).toBe(file.stats.bytesFetched);
+    expect(file.stats.requests).toBe(2);
   });
 
   test("a server that answers 200 with the whole body: kept, and no further requests", async () => {
@@ -476,6 +485,12 @@ describe("httpSource", () => {
       expect(Array.from(view.y)).toEqual(Array.from(local.y));
     }
     expect(calls).toEqual([{ range: "bytes=0-65535", method: "GET" }]);
+    // The stats say so: the reader's own reads stay small, the download does not.
+    expect(file.stats.wholeFile).toBe(true);
+    expect(file.stats.bytesDownloaded).toBe(bytes.length);
+    expect(file.stats.requests).toBe(4);
+    expect(file.stats.bytesFetched).toBeLessThan(bytes.length / 10);
+    expect(source.transferred?.()).toEqual({ wholeFile: true, bytesDownloaded: bytes.length });
   });
 
   test("a hidden Content-Range falls back to HEAD for the size", async () => {

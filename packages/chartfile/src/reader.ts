@@ -190,8 +190,19 @@ export class ChartFile {
   /** Global extremes of `y`; NaN for an empty series. */
   readonly yMin: number;
   readonly yMax: number;
-  /** Requests and bytes fetched since `open`, across all calls. */
-  readonly stats: { requests: number; bytesFetched: number };
+  /**
+   * Since `open`, across all calls: the reader's `requests` to the source
+   * and the `bytesFetched` they returned; `bytesDownloaded`, the bytes that
+   * really came over the network (the same, unless the source says
+   * otherwise); and `wholeFile`, true once an `httpSource` host has answered
+   * a range request with 200 and the whole file, which is then in memory.
+   */
+  readonly stats: {
+    requests: number;
+    bytesFetched: number;
+    wholeFile: boolean;
+    bytesDownloaded: number;
+  };
 
   private readonly cache: BlockCache;
   private readonly ctor: YArrayConstructor;
@@ -293,8 +304,9 @@ export class ChartFile {
   /**
    * Answer a viewport. With `aligned` the answer is exact and read from one
    * level. Otherwise it is read from the raw columns when the viewport holds
-   * at most `rawLimit` points or no level has buckets as narrow as a column
-   * (exact), and from whole buckets of one level otherwise (`approximate`).
+   * at most `rawLimit` points, or a bucket of the level would reach more than
+   * one column past the one it starts in (exact), and from whole buckets of
+   * one level otherwise (`approximate`).
    */
   async view(viewport: Viewport, options: ViewOptions = {}): Promise<ChartView> {
     const { width, aligned } = viewport;
@@ -338,20 +350,34 @@ export class ChartFile {
       throw new RangeError(`vzc: viewport [${xMin}, ${xMax}) is too large to compute`);
     }
     // Spec 3.3: the coarsest level with at least four buckets per column,
-    // else the finest level if its buckets are no wider than a column. When
-    // no level is `fine` enough the viewport is read raw, whatever rawLimit is.
+    // else the finest. -1 when the file has no levels.
     let level = h.levels.findIndex(({ bucket }) => bucket <= columnWidth / 4);
-    let fine = level >= 0;
-    if (!fine) {
-      level = h.levels.length - 1;
-      fine = level >= 0 && h.levels[level].bucket <= columnWidth;
-    }
+    if (level < 0) level = h.levels.length - 1;
     const edges = new Float64Array(width + 1);
 
     if (h.mode === "uniform") {
       // edges: first sample index of each column, spec 3.2.
       for (let j = 0; j <= width; j++) edges[j] = Math.ceil(left + j * columnWidth);
-      if (!fine || clamp(edges[width], n) - clamp(edges[0], n) <= rawLimit) {
+      // A bucket goes to the column where it starts; the one that straddles
+      // the left edge of the viewport goes to column 0.
+      let buckets = edges;
+      let raw = level < 0 || clamp(edges[width], n) - clamp(edges[0], n) <= rawLimit;
+      if (!raw) {
+        const { bucket, records } = h.levels[level];
+        buckets = edges.map((b, j) =>
+          clamp(j ? Math.ceil(b / bucket) : Math.floor(b / bucket), records),
+        );
+        // No drawn bucket may reach past the column after the one it starts in.
+        let first = 0;
+        let last = 0;
+        for (let k = buckets[0]; k < buckets[width] && !raw; k++) {
+          const end = Math.min((k + 1) * bucket, n) - 1;
+          while (first + 1 < width && edges[first + 1] <= k * bucket) first++;
+          while (last + 1 < width && edges[last + 1] <= end) last++;
+          raw = last - first > 1;
+        }
+      }
+      if (raw) {
         await this.uniformRaw(
           columns,
           h,
@@ -360,16 +386,7 @@ export class ChartFile {
         );
         return finish(columns, "raw", null, io.cost);
       }
-      // A bucket goes to the column where it starts; the one that straddles
-      // the left edge of the viewport goes to column 0.
-      const { bucket, records } = h.levels[level];
-      await this.uniformLevel(
-        columns,
-        h,
-        level,
-        edges.map((b, j) => clamp(j ? Math.ceil(b / bucket) : Math.floor(b / bucket), records)),
-        io,
-      );
+      await this.uniformLevel(columns, h, level, buckets, io);
       return finish(columns, "approximate", level, io.cost);
     }
 
@@ -407,21 +424,39 @@ export class ChartFile {
       const hiMin = r1 > 0 && xLast(r1 - 1) >= hi ? start(r1 - 1) : hiMax;
       i0 = loMin;
       i1 = hiMax;
-      if (!fine || hiMax - loMin <= rawLimit) {
-        // Raw for certain. Read from the start of the undecided buckets (the
-        // points outside [lo, hi) are skipped while reducing), unless one of
-        // them is large enough to be worth searching.
-        run = undefined;
-        if (loMax - loMin > SEARCH_CHUNK) i0 = await this.searchX(h, loMin, loMax, lo, io);
-        if (hiMax - hiMin > SEARCH_CHUNK) i1 = await this.searchX(h, hiMin, hiMax, hi, io);
-      } else if (hiMin - loMax <= rawLimit) {
+      let raw = hiMax - loMin <= rawLimit;
+      if (!raw && hiMin - loMax <= rawLimit) {
         // Too close to call from the level: count exactly in the raw x column.
         i0 = await this.searchX(h, loMin, loMax, lo, io);
         i1 = await this.searchX(h, hiMin, hiMax, hi, io);
-        if (i1 - i0 <= rawLimit) run = undefined;
+        raw = i1 - i0 <= rawLimit;
       }
-      // Approximate: the bucket that straddles the left edge is drawn too.
-      if (run && loMin < loMax) run = { ...run, r0: r0 - 1 };
+      if (!raw) {
+        // Approximate: the bucket that straddles the left edge is drawn too,
+        // and no drawn bucket may reach past the column after the one it
+        // starts in (the column of x is the last j with edges[j] <= x).
+        if (loMin < loMax) run = { ...run, r0: r0 - 1 };
+        let first = 0;
+        let last = 0;
+        for (let r = run.r0; r < r1 && !raw; r++) {
+          const xFirst = data.getFloat64((r - from) * h.recordBytes, true);
+          while (first + 1 < width && edges[first + 1] <= xFirst) first++;
+          while (last + 1 < width && edges[last + 1] <= xLast(r)) last++;
+          raw = last - first > 1;
+        }
+      }
+      if (raw) {
+        // Read from the start of the undecided buckets (points outside
+        // [lo, hi) are skipped while reducing), unless one of them is large
+        // enough to be worth searching.
+        run = undefined;
+        if (i0 === loMin && loMax - loMin > SEARCH_CHUNK) {
+          i0 = await this.searchX(h, loMin, loMax, lo, io);
+        }
+        if (i1 === hiMax && hiMax - hiMin > SEARCH_CHUNK) {
+          i1 = await this.searchX(h, hiMin, hiMax, hi, io);
+        }
+      }
     }
     if (!run) {
       await this.explicitRaw(columns, h, edges, i0, i1, io);

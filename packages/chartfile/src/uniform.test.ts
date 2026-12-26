@@ -128,10 +128,12 @@ describe("uniform files against a brute-force M4", () => {
             `raw ${label}`,
           );
 
-          // Never raw by count; raw all the same when no level is fine enough.
+          // Never raw by count; raw all the same when a bucket is too wide for the columns.
           const approx = await file.view({ xMin: a, xMax: b, width }, { rawLimit: -1 });
           const levels = file.header.levels;
-          const level = approximateLevel(levels, (b - a) / step / width);
+          const level = approximateLevel(levels, (b - a) / step / width, n, edges, (s) =>
+            uniformLevel(s, n),
+          );
           if (level < 0) {
             expect(approx.mode, label).toBe("raw");
             expectView(
@@ -164,11 +166,13 @@ describe("uniform files against a brute-force M4", () => {
     expect(await at(641)).toBe("approximate");
     expect(await at(641, 641)).toBe("raw");
     expect(await at(640, 639)).toBe("approximate");
-    // Columns narrower than the finest bucket (64 samples): raw whatever the limit.
-    expect(await at(639, 0)).toBe("raw");
+    // A bucket of the finest level (64 samples) may reach one column past the
+    // one it starts in, not two: columns of 63.9 samples pass, columns of 20 do not.
+    expect(await at(639, 0)).toBe("approximate");
+    expect(await at(200, 0)).toBe("raw");
     expect(
-      (await file.view({ xMin: 100, xMax: 100 + 639, width: 10 }, { rawLimit: 0 })).visiblePoints,
-    ).toBe(639);
+      (await file.view({ xMin: 100, xMax: 300, width: 10 }, { rawLimit: 0 })).visiblePoints,
+    ).toBe(200);
     // Points off the ends of the file do not count.
     expect((await file.view({ xMin: -5000, xMax: 600, width: 10 })).mode).toBe("raw");
   });
@@ -247,7 +251,13 @@ describe("uniform files against a brute-force M4", () => {
           const edges = uniformEdges(start, step, xMin, xMax, width);
           const clip = (v: number): number => Math.min(Math.max(v, 0), n);
           const held = clip(edges[width]) - clip(edges[0]);
-          const level = approximateLevel(file.header.levels, (xMax - xMin) / step / width);
+          const level = approximateLevel(
+            file.header.levels,
+            (xMax - xMin) / step / width,
+            n,
+            edges,
+            (s) => uniformLevel(s, n),
+          );
           expect(view.mode).toBe(held <= rawLimit || level < 0 ? "raw" : "approximate");
           if (view.mode === "approximate") expect(view.level).toBe(level);
           const expected =

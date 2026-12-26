@@ -151,7 +151,10 @@ console.log(
     `${WIDTH_CSS_PIXELS} px wide, median of ${SAMPLES} (${process.version})`,
 );
 console.log(
-  row(["visible points", "index ms", "no index ms", "speedup", "index out", "no index out"], widths),
+  row(
+    ["visible points", "index ms", "no index ms", "speedup", "index out", "no index out"],
+    widths,
+  ),
 );
 for (const view of views) {
   console.log(

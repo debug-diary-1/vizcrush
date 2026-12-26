@@ -146,11 +146,16 @@ function explicitLevels(x: Float64Array, y: YArray, base: number, dtype: Dtype):
   const origin = x[0];
   const span = x[n - 1] - origin;
   const limit = Math.ceil(n / base);
-  // D0 = span / 2^p for the largest p in 1…52 whose bucket count fits the
-  // limit. Halving the width never merges buckets, so the first p that
-  // fails ends the search.
+  // P is the largest p in 1…52 whose bucket count c_p fits the limit; D0 is
+  // span / 2^p for the smallest p with c_p = c_P. Halving the width never
+  // merges buckets, so c_p only grows: the first p that fails ends the
+  // search, and D0 is the width at which the count last grew. Once every
+  // distinct x has its own bucket the count cannot grow again.
+  let distinct = 1;
+  for (let i = 1; i < n; i++) if (x[i] !== x[i - 1]) distinct++;
   let d0 = 0;
-  for (let p = 1; p <= 52 && span > 0; p++) {
+  let count = 0;
+  for (let p = 1; p <= 52 && span > 0 && count < distinct; p++) {
     const d = span / Math.pow(2, p);
     if (!(d > 0)) break;
     let buckets = 0;
@@ -163,7 +168,10 @@ function explicitLevels(x: Float64Array, y: YArray, base: number, dtype: Dtype):
       }
     }
     if (buckets > limit) break;
-    d0 = d;
+    if (buckets > count) {
+      count = buckets;
+      d0 = d;
+    }
   }
   if (d0 === 0) return [];
 

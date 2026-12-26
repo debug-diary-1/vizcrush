@@ -465,11 +465,15 @@ fn approximate_view_uses_whole_buckets_of_the_coarsest_level_that_fits() {
     assert_eq!(view.columns.x_last, [191.0, 255.0, 319.0]);
     assert_eq!(view.columns.first[0], ys[64]);
     assert_eq!(view.columns.last[2], ys[319]);
-    // Columns narrower than the finest bucket are never drawn from buckets:
-    // the answer is raw whatever the raw limit.
+    // A bucket may reach into the column after the one it starts in, no
+    // further. Columns of 63 samples: a 64-sample bucket spans two at most.
     let view = reader.view(0.0, 6300.0, 100, Some(0)).unwrap();
+    assert_eq!((view.mode, view.exact), (ViewMode::Approximate, false));
+    // Columns of 20 samples: a bucket would span four, so the answer is raw
+    // whatever the raw limit.
+    let view = reader.view(0.0, 2000.0, 100, Some(0)).unwrap();
     assert_eq!((view.mode, view.exact), (ViewMode::Raw, true));
-    assert_eq!(view.columns.count.iter().sum::<u64>(), 6300);
+    assert_eq!(view.columns.count, vec![20; 100]);
 }
 
 #[test]

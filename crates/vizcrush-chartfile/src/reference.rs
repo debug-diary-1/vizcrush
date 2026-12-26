@@ -118,15 +118,38 @@ pub fn reference_d0(xs: &[f64], base: u64) -> Option<f64> {
     if span.is_nan() || span <= 0.0 {
         return None;
     }
-    let limit = n.div_ceil(base);
-    let mut d0 = None;
-    for p in 1..=52u32 {
-        let width = span / (1u64 << p) as f64;
-        if width > 0.0 && reference_bucket_count(xs, origin, width) <= limit {
-            d0 = Some(width);
+    let widths: Vec<f64> = (0..=52u32).map(|p| span / (1u64 << p) as f64).collect();
+    let counts: Vec<u64> = widths
+        .iter()
+        .map(|width| {
+            if *width > 0.0 {
+                reference_bucket_count(xs, origin, *width)
+            } else {
+                u64::MAX
+            }
+        })
+        .collect();
+    d0_from_counts(&widths, &counts, n.div_ceil(base))
+}
+
+/// The `D0` rule given `widths[p] = span / 2^p` and their bucket counts
+/// `counts[p]` for `p = 0 … 52` (entry 0 is unused): `P` is the largest `p`
+/// with `counts[p] <= limit`, searching upwards from 1 and stopping at the
+/// first failure; `D0` is the width of the smallest `p` with
+/// `counts[p] == counts[P]`.
+pub fn d0_from_counts(widths: &[f64], counts: &[u64], limit: u64) -> Option<f64> {
+    let mut top = None;
+    for p in 1..=52 {
+        if widths[p] > 0.0 && counts[p] <= limit {
+            top = Some(p);
+        } else {
+            break;
         }
     }
-    d0
+    let top = top?;
+    (1..=top)
+        .find(|p| counts[*p] == counts[top])
+        .map(|p| widths[p])
 }
 
 /// Default explicit ladder (§2.3), coarsest first.
@@ -172,18 +195,22 @@ pub fn explicit_edges(x_min: f64, x_max: f64, width: u64) -> (Vec<f64>, f64) {
 }
 
 /// Index of the level §3.3 uses for columns `column` wide: the coarsest with
-/// `bucket <= column / 4`, else the finest if its `bucket <= column`, else
-/// none (the viewport is answered raw).
+/// `bucket <= column / 4`, else the finest. `None` when there are no levels.
 pub fn choose_level(buckets: &[f64], column: f64) -> Option<usize> {
     for (i, bucket) in buckets.iter().enumerate() {
         if *bucket <= column / 4.0 {
             return Some(i);
         }
     }
-    match buckets.last() {
-        Some(finest) if *finest <= column => Some(buckets.len() - 1),
-        _ => None,
-    }
+    buckets.len().checked_sub(1)
+}
+
+/// Column of a point at `v` (a sample index or an `x`): the largest `j` with
+/// `edges[j] <= v`, clamped to the first and last column (§3.3).
+fn clamped_column(edges: &[f64], v: f64) -> usize {
+    let width = edges.len() - 1;
+    let below = edges[..width].partition_point(|e| *e <= v);
+    below.saturating_sub(1)
 }
 
 /// Column `j` with `edges[j] <= v < edges[j + 1]`, if any.
@@ -237,6 +264,10 @@ pub struct RefScan {
     cells: Vec<Option<Cell>>,
     /// §3.3: the bucket being collected (its index and its reduction so far).
     pending: Option<(f64, Cell)>,
+    /// §3.3: sample index of the first and last point of that bucket.
+    pending_span: (u64, u64),
+    /// §3.3: a drawn bucket reached past the column after the one it starts in.
+    too_wide: bool,
 }
 
 impl RefScan {
@@ -246,6 +277,8 @@ impl RefScan {
             uniform,
             cells: vec![None; width as usize],
             pending: None,
+            pending_span: (0, 0),
+            too_wide: false,
         }
     }
 
@@ -318,10 +351,14 @@ impl RefScan {
         };
         if let Some(key) = key {
             match &mut self.pending {
-                Some((current, cell)) if *current == key => absorb(cell, &point),
+                Some((current, cell)) if *current == key => {
+                    absorb(cell, &point);
+                    self.pending_span.1 = i;
+                }
                 _ => {
                     self.place_pending();
                     self.pending = Some((key, point));
+                    self.pending_span = (i, i);
                 }
             }
             return;
@@ -353,49 +390,63 @@ impl RefScan {
             Some(pending) => pending,
             None => return,
         };
-        let column = match &self.rule {
+        // (drawn, where the bucket starts, its first and last point) by the rule.
+        let (edges, drawn, begin, ends) = match &self.rule {
             Rule::UniformEdges {
                 edges,
                 bucket: Some(size),
             } => {
-                // The bucket's nominal extent is [k*S, (k+1)*S).
+                // The bucket's nominal extent is [k*S, (k+1)*S); its points are
+                // the samples actually present.
                 let begin = key * *size as f64;
                 let end = (key + 1.0) * *size as f64;
-                if end > edges[0] && begin < edges[edges.len() - 1] {
-                    if begin < edges[0] {
-                        Some(0)
-                    } else {
-                        column_between(edges, begin)
-                    }
-                } else {
-                    None
-                }
+                let drawn = end > edges[0] && begin < edges[edges.len() - 1];
+                let ends = (self.pending_span.0 as f64, self.pending_span.1 as f64);
+                (edges, drawn, begin, ends)
             }
             Rule::ExplicitEdges {
                 edges,
                 level: Some(_),
             } => {
-                if cell.x_last >= edges[0] && cell.x_first < edges[edges.len() - 1] {
-                    if cell.x_first < edges[0] {
-                        Some(0)
-                    } else {
-                        column_between(edges, cell.x_first)
-                    }
-                } else {
-                    None
-                }
+                let drawn = cell.x_last >= edges[0] && cell.x_first < edges[edges.len() - 1];
+                (edges, drawn, cell.x_first, (cell.x_first, cell.x_last))
             }
-            _ => None,
+            _ => return,
         };
-        if let Some(j) = column {
-            self.merge(j, &cell);
+        if !drawn {
+            return;
         }
+        // A drawn bucket may reach at most into the column after its own.
+        if clamped_column(edges, ends.1) > clamped_column(edges, ends.0) + 1 {
+            self.too_wide = true;
+        }
+        let j = if begin < edges[0] {
+            0
+        } else {
+            match column_between(edges, begin) {
+                Some(j) => j,
+                None => return,
+            }
+        };
+        self.merge(j, &cell);
     }
 
     fn merge(&mut self, j: usize, piece: &Cell) {
         match &mut self.cells[j] {
             Some(cell) => absorb(cell, piece),
             empty => *empty = Some(*piece),
+        }
+    }
+
+    /// The per-column arrays of a §3.3 scan, or `None` when a drawn bucket
+    /// reaches past the column after the one it starts in (the viewport is
+    /// then answered raw).
+    pub fn finish_approximate(mut self) -> Option<Columns> {
+        self.place_pending();
+        if self.too_wide {
+            None
+        } else {
+            Some(self.finish())
         }
     }
 
@@ -521,7 +572,8 @@ pub fn reference_explicit_aligned(
 
 #[allow(clippy::too_many_arguments)]
 /// Arbitrary uniform viewport over a whole in-memory series: decides between
-/// raw and approximate exactly as §3.2 and §3.3 say. `buckets` are the level
+/// raw and approximate exactly as §3.2 and §3.3 say (including the fall back
+/// to raw when a drawn bucket is too wide for its column). `buckets` are the level
 /// sizes, coarsest first. Returns the mode, the level index used, and the columns.
 pub fn reference_uniform_view(
     ys: &[f64],
@@ -542,16 +594,21 @@ pub fn reference_uniform_view(
     } else {
         choose_level(buckets, spc)
     };
-    let mode = if level.is_some() {
-        ViewMode::Approximate
-    } else {
-        ViewMode::Raw
-    };
-    let mut scan = RefScan::uniform_edges(start, step, edges, level.map(|l| buckets[l] as u64));
+    if let Some(level) = level {
+        let bucket = Some(buckets[level] as u64);
+        let mut scan = RefScan::uniform_edges(start, step, edges.clone(), bucket);
+        for (i, &y) in ys.iter().enumerate() {
+            scan.feed(i as u64, 0.0, y);
+        }
+        if let Some(columns) = scan.finish_approximate() {
+            return (ViewMode::Approximate, Some(level), columns);
+        }
+    }
+    let mut scan = RefScan::uniform_edges(start, step, edges, None);
     for (i, &y) in ys.iter().enumerate() {
         scan.feed(i as u64, 0.0, y);
     }
-    (mode, level, scan.finish())
+    (ViewMode::Raw, None, scan.finish())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,14 +634,18 @@ pub fn reference_explicit_view(
     } else {
         choose_level(buckets, column)
     };
-    let mode = if level.is_some() {
-        ViewMode::Approximate
-    } else {
-        ViewMode::Raw
-    };
-    let mut scan = RefScan::explicit_edges(edges, level.map(|l| (origin, buckets[l])));
+    if let Some(level) = level {
+        let mut scan = RefScan::explicit_edges(edges.clone(), Some((origin, buckets[level])));
+        for (i, (&x, &y)) in xs.iter().zip(ys).enumerate() {
+            scan.feed(i as u64, x, y);
+        }
+        if let Some(columns) = scan.finish_approximate() {
+            return (ViewMode::Approximate, Some(level), columns);
+        }
+    }
+    let mut scan = RefScan::explicit_edges(edges, None);
     for (i, (&x, &y)) in xs.iter().zip(ys).enumerate() {
         scan.feed(i as u64, x, y);
     }
-    (mode, level, scan.finish())
+    (ViewMode::Raw, None, scan.finish())
 }

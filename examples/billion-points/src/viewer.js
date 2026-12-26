@@ -31,6 +31,14 @@ import {
 } from "@vizcrush/chartfile";
 
 const TILE_LIMIT = 32;
+// The whole-series view may put several buckets in a column so that the series
+// fills the width: the smallest count that fills FIT_FILL of it, at most
+// FIT_MAX_BUCKETS. Thirteen is enough for any series of more than about 520
+// points per column; a shorter one that no level fits is read raw, which is
+// at most FIT_RAW_POINTS points per column.
+const FIT_FILL = 0.9;
+const FIT_MAX_BUCKETS = 13;
+const FIT_RAW_POINTS = 600;
 const COLUMN_FIELDS = ["first", "last", "min", "max", "count"];
 const PREFETCH_IDLE_MS = 120;
 const PREFETCH_MAX_BYTES = 300_000;
@@ -163,9 +171,10 @@ function timeAxisOf(meta) {
 }
 
 /**
- * The column widths the viewer can show, coarsest first. Stored levels come
- * first (aligned, exact); below the finest one the ladder continues with the
- * same 1.33× / 1.5× steps and is answered from the raw points.
+ * The zoom steps of a file, coarsest first. Stored levels come first (aligned,
+ * exact); below the finest one the ladder continues with the same 1.33× / 1.5×
+ * steps and is answered from the raw points. The whole-series step is not
+ * here: it depends on the width of the chart (see `_layout`).
  */
 function buildLadder(header, span) {
   const uniform = header.mode === "uniform";
@@ -174,23 +183,43 @@ function buildLadder(header, span) {
   const ladder = header.levels.map((level, index) => ({
     colX: level.bucket * scale,
     level: index,
+    m: 1,
   }));
-  let width = ladder.length > 0 ? ladder[ladder.length - 1].colX : 64 * spacing;
-  if (ladder.length === 0) {
-    // A file too small to have levels: every step is read raw.
-    const top = [];
-    for (let w = width; w < span * 2 && top.length < 80; w *= 2) top.push(w, w * 1.5);
-    top.sort((a, b) => b - a);
-    for (const colX of top) ladder.push({ colX, level: -1 });
-    width = top.length > 0 ? top[top.length - 1] : width;
-  }
+  const finest = ladder.length > 0 ? ladder[ladder.length - 1].colX : 64 * spacing;
   const floor = spacing / 32;
   for (let k = 1; k < 80; k++) {
-    const colX = k % 2 === 1 ? width * 0.75 * 2 ** (-(k - 1) / 2) : width * 2 ** (-k / 2);
+    const colX = k % 2 === 1 ? finest * 0.75 * 2 ** (-(k - 1) / 2) : finest * 2 ** (-k / 2);
     if (colX < floor) break;
-    ladder.push({ colX, level: -1 });
+    ladder.push({ colX, level: -1, m: 1 });
   }
   return ladder;
+}
+
+/**
+ * The aligned step for the whole-series view: the stored level and the number
+ * of its buckets per column that cover `need` (x per column) most tightly.
+ * Among the choices that fill FIT_FILL of the width it is the one with the
+ * fewest buckets per column, which is the cheapest to read; if none does, the
+ * fullest. `steps` are ladder entries; `null` when no level can cover it.
+ */
+export function fitStep(steps, need) {
+  let best = null;
+  for (const step of steps) {
+    if (step.level < 0) continue;
+    const m = Math.max(1, Math.ceil(need / step.colX - 1e-9));
+    if (m > FIT_MAX_BUCKETS) continue;
+    const fill = need / (m * step.colX);
+    const good = fill >= FIT_FILL;
+    const better =
+      best === null ||
+      (good !== best.good
+        ? good
+        : good
+          ? m < best.m || (m === best.m && fill > best.fill)
+          : fill > best.fill);
+    if (better) best = { step, m, fill, good };
+  }
+  return best;
 }
 
 function createColumns(width) {
@@ -286,6 +315,7 @@ class Viewer {
     this.rows = 0;
 
     this._ladder = [];
+    this._fitZi = 0;
     this._zi = 0;
     this._k0 = 0;
     this._tiles = [];
@@ -467,6 +497,10 @@ class Viewer {
       lastFromMemory: this._last.cached,
       totalRequests: chart?.stats.requests ?? 0,
       totalBytes: chart?.stats.bytesFetched ?? 0,
+      // A host that ignores Range sent the whole file once; every read since
+      // came from memory. Absent in readers that do not report it.
+      wholeFile: chart?.stats.wholeFile === true,
+      bytesDownloaded: chart?.stats.bytesDownloaded ?? null,
       fps: this._fps(),
       firstPaintMs: this.firstPaintMs,
     };
@@ -777,7 +811,9 @@ class Viewer {
     this._origin = this._uniform ? header.x.start : header.origin;
     this._span = this._uniform ? chart.count * header.x.step : chart.xMax - this._origin;
     if (!(this._span > 0)) this._span = this._uniform ? header.x.step : 1;
-    this._ladder = buildLadder(header, this._span);
+    this._base = buildLadder(header, this._span);
+    this._ladder = this._base;
+    this._fitSteps = new Map();
     this._time = timeAxisOf(header.meta);
     if (this._title) {
       const name = header.meta?.name ?? this._label;
@@ -795,23 +831,73 @@ class Viewer {
 
   /** Start at the whole series for the current canvas width. */
   _enter() {
-    const fit = this._fit();
-    this._fitZi = fit.zi;
+    this._layout();
     this._entered = true;
-    this._setView(fit.zi, fit.k0, true);
+    this._setView(0, this._fitView.k0, true);
   }
 
-  /** The finest ladder step that shows the whole series, centred. */
-  _fit() {
-    const ladder = this._ladder;
-    const need = this._uniform ? this._span : this._span * (1 + 1e-12);
-    let zi = 0;
-    for (let i = 0; i < ladder.length; i++) {
-      if (ladder[i].colX * this.columns >= need) zi = i;
-      else break;
+  /**
+   * Build the ladder for the current width: the whole-series step first, then
+   * every step of the file that is clearly finer.
+   *
+   * The whole-series step is chosen to fill the width. Levels step by 1.33× or
+   * 1.5×, so one bucket per column can leave a third of the chart empty; an
+   * aligned viewport may put `m` whole buckets in each column instead, which
+   * is just as exact. The step is the level and `m` that fill at least
+   * FIT_FILL of the width with the smallest `m` (the fewest records to read).
+   * A series small enough to read raw gets columns of exactly span / width,
+   * and so does a short series that no level fits that well.
+   */
+  _layout() {
+    const width = this.columns;
+    const need = (this._span / width) * (this._uniform ? 1 : 1 + 1e-12);
+    const count = this.chart.count;
+    let fit = null;
+    if (count > 64 * width) {
+      // A short series that no level fits well is read raw instead.
+      const best = fitStep(this._base, need);
+      if (best && (best.good || count > FIT_RAW_POINTS * width)) {
+        const key = `${best.step.level}:${best.m}`;
+        fit = best.m === 1 ? best.step : this._fitSteps.get(key);
+        if (!fit) {
+          fit = { colX: best.m * best.step.colX, level: best.step.level, m: best.m };
+          this._fitSteps.set(key, fit);
+        }
+      }
     }
-    const used = Math.ceil(this._span / ladder[zi].colX);
-    return { zi, k0: -Math.floor(Math.max(0, this.columns - used) / 2) };
+    if (!fit) {
+      const key = `raw:${width}`;
+      fit = this._fitSteps.get(key) ?? {
+        colX: need * (1 + 1e-9),
+        level: -1,
+        m: 1,
+        rawLimit: count,
+      };
+      this._fitSteps.set(key, fit);
+    }
+    this._ladder = [fit];
+    for (const entry of this._base) {
+      if (entry !== fit && entry.colX <= fit.colX / 1.2) this._ladder.push(entry);
+    }
+    const used = Math.ceil(this._span / fit.colX - 1e-9);
+    this._fitView = { zi: 0, k0: -Math.floor(Math.max(0, width - used) / 2) };
+    this._fitZi = 0;
+
+    // Steps are numbered afresh; answers follow their step or are dropped.
+    this._inflight?.controller.abort();
+    this._inflight = null;
+    this._queue.length = 0;
+    this._layoutVersion = (this._layoutVersion ?? 0) + 1;
+    this._tiles = this._tiles.filter((tile) => {
+      tile.zi = this._ladder.indexOf(tile.step);
+      return tile.zi >= 0;
+    });
+    this._overview = null;
+  }
+
+  /** The whole-series view: step 0, centred. */
+  _fit() {
+    return this._fitView;
   }
 
   _key() {
@@ -823,6 +909,8 @@ class Viewer {
     const half = Math.floor(this.columns / 2);
     const most = Math.max(-half, Math.ceil(this._span / colX) - (this.columns - half));
     k0 = Math.min(most, Math.max(-half, Math.round(k0)));
+    // The whole-series step shows everything already: it does not pan.
+    if (zi === 0) k0 = this._fitView.k0;
     if (!force && zi === this._zi && k0 === this._k0) return;
     this._direction = zi === this._zi ? Math.sign(k0 - this._k0) : 0;
     this._zi = zi;
@@ -842,7 +930,7 @@ class Viewer {
     const entry = this._ladder[zi];
     const left = anchor - (column + 0.5) * entry.colX;
     let k0 = Math.round(left / entry.colX);
-    if (entry.level >= 0) {
+    if (entry.level >= 0 && entry.m === 1) {
       // The reader decides which aligned viewport is nearest.
       const snapped = this.chart.snap({
         xMin: this._origin + left,
@@ -869,7 +957,7 @@ class Viewer {
           xMin: start + k0 * samples * step,
           xMax: start + (k0 + width) * samples * step,
           width,
-          aligned: { level: entry.level, firstBucket: k0, bucketsPerColumn: 1 },
+          aligned: { level: entry.level, firstBucket: k0 * entry.m, bucketsPerColumn: entry.m },
         };
       }
       // Raw columns. A third of a sample to the left keeps every column edge
@@ -887,7 +975,11 @@ class Viewer {
       width,
     };
     if (entry.level >= 0) {
-      viewport.aligned = { level: entry.level, firstBucket: k0, bucketsPerColumn: 1 };
+      viewport.aligned = {
+        level: entry.level,
+        firstBucket: k0 * entry.m,
+        bucketsPerColumn: entry.m,
+      };
     }
     return viewport;
   }
@@ -904,7 +996,7 @@ class Viewer {
   _costOf(zi, width) {
     const header = this.chart.header;
     const entry = this._ladder[zi];
-    if (entry.level >= 0) return width * header.recordBytes;
+    if (entry.level >= 0) return width * entry.m * header.recordBytes;
     const points = Math.min(header.count, (width * entry.colX * header.count) / this._span);
     return points * (header.y.byteLength / Math.max(1, header.count) + (this._uniform ? 0 : 8));
   }
@@ -917,7 +1009,7 @@ class Viewer {
 
   /** Columns fetched beyond each side of the window. */
   _margin(zi) {
-    if (!this._prefetchOn || this._gridless(zi)) return 0;
+    if (!this._prefetchOn || this._gridless(zi) || zi === 0) return 0;
     return Math.ceil(this.columns / (this._ladder[zi].level >= 0 ? 2 : 4));
   }
 
@@ -1004,15 +1096,13 @@ class Viewer {
     if (right < end) {
       this._viewCost.asked = true;
       // The hull of the holes, widened by the margin where it meets an edge.
-      const fit = this._fit();
-      const whole = zi === fit.zi && k0 === fit.k0;
-      const margin = whole ? 0 : this._margin(zi);
+      const margin = this._margin(zi);
       const from = right === k0 ? k0 - margin : right;
       const to = left === end ? end + margin : left;
       this._want({ zi, k0: from, width: to - from, purpose: "view" });
       return;
     }
-    if (!this._prefetchOn || this._inflight) return;
+    if (!this._prefetchOn || this._inflight || zi === 0) return;
     // Covered. Fetch the next stretch before a pan in progress reaches the edge.
     const margin = this._margin(zi);
     const colX = this._ladder[zi].colX;
@@ -1053,13 +1143,20 @@ class Viewer {
   _start(request) {
     const chart = this.chart;
     const controller = new AbortController();
+    const layout = this._layoutVersion;
     request.controller = controller;
     this._inflight = request;
     chart
-      .view(this._viewport(request.zi, request.k0, request.width), { signal: controller.signal })
+      .view(this._viewport(request.zi, request.k0, request.width), {
+        signal: controller.signal,
+        // Only the raw whole-series step of a short series asks for more than
+        // the reader's usual raw limit.
+        rawLimit: this._ladder[request.zi].rawLimit,
+      })
       .then((result) => {
-        if (chart !== this.chart) return;
+        if (chart !== this.chart || layout !== this._layoutVersion) return;
         const tile = {
+          step: this._ladder[request.zi],
           zi: request.zi,
           k0: request.k0,
           width: request.width,
@@ -1072,8 +1169,7 @@ class Viewer {
           this._viewCost.requests += result.requests;
           this._viewCost.bytes += result.bytesFetched;
         }
-        const fit = this._fit();
-        if (tile.zi === fit.zi && tile.k0 === fit.k0 && tile.width === this.columns) {
+        if (tile.zi === 0 && tile.k0 === this._fitView.k0 && tile.width === this.columns) {
           this._overview = tile;
         } else {
           this._tiles.push(tile);
@@ -1125,7 +1221,8 @@ class Viewer {
     const { _zi: zi, _k0: k0, columns } = this;
     const centre = (k0 + columns / 2) * this._ladder[zi].colX;
     for (const next of [zi + 1, zi - 1]) {
-      if (next < this._fitZi || next >= this._ladder.length) continue;
+      // Step 0 is the whole-series picture, which is held anyway.
+      if (next < 1 || next >= this._ladder.length) continue;
       const margin = this._margin(next);
       const left = Math.round(centre / this._ladder[next].colX - columns / 2) - margin;
       this._queue.push({ zi: next, k0: left, width: columns + 2 * margin, purpose: "prefetch" });
@@ -1162,13 +1259,23 @@ class Viewer {
     }
     if (this.chart && widthChanged) {
       // Tiles are in file columns, not window columns, so they survive a
-      // resize; only the whole-series picture depends on the width.
-      this._overview = null;
+      // resize; only the whole-series step depends on the width.
       if (wasFit) this._enter();
       else {
-        const fit = this._fit();
-        this._fitZi = fit.zi;
-        const zi = Math.max(fit.zi, this._zi);
+        const step = this._ladder[this._zi];
+        this._layout();
+        let zi = this._ladder.indexOf(step);
+        if (zi < 1) {
+          // That step is not on the new ladder: take the nearest one.
+          zi = 1;
+          for (let i = 2; i < this._ladder.length; i++) {
+            const nearer =
+              Math.abs(Math.log(this._ladder[i].colX / step.colX)) <
+              Math.abs(Math.log(this._ladder[zi].colX / step.colX));
+            if (nearer) zi = i;
+          }
+          zi = Math.min(zi, this._ladder.length - 1);
+        }
         this._setView(zi, Math.round(centre / this._ladder[zi].colX - width / 2), true);
       }
     }
@@ -1571,14 +1678,24 @@ class Viewer {
     set(
       cells.last,
       `<span>this view</span> ${
-        stats.lastFromMemory
+        stats.lastFromMemory ||
+        stats.wholeFile ||
+        (stats.answerMs !== null && stats.lastRequests === 0)
           ? "from memory"
           : `${stats.lastRequests} req · ${formatBytes(stats.lastBytes)}`
       }`,
     );
+    // The whole-file line is longer than a cell: give it a row of its own.
+    cells.total.classList.toggle("vzc-wide", stats.wholeFile);
     set(
       cells.total,
-      `<span>total</span> ${stats.totalRequests} req · ${formatBytes(stats.totalBytes)}`,
+      stats.wholeFile
+        ? `<span>whole file downloaded once${
+            stats.bytesDownloaded === null
+              ? ""
+              : `:</span> ${formatBytes(stats.bytesDownloaded)}<span>`
+          }</span>`
+        : `<span>total</span> ${stats.totalRequests} req · ${formatBytes(stats.totalBytes)}`,
     );
     set(
       cells.fps,

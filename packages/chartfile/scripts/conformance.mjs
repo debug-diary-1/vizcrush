@@ -145,6 +145,27 @@ const cases = [
       y: Float32Array.from(y),
     }),
   },
+  {
+    // Spec note 33: few distinct x, many points each (a plateau in c_p).
+    name: "explicit-i16, 1,000 points per x (derived)",
+    kind: "explicit-f64",
+    count: 200000,
+    seed: 16,
+    viewports: 80,
+    derive: ({ x, y }) => ({
+      x: x.map((_, i) => 1.7e12 + Math.floor(i / 1000)),
+      y: Int16Array.from(y, (v) => Math.round(v * 20)),
+    }),
+  },
+  {
+    // Spec note 33: 100 points per x, the x unevenly spaced.
+    name: "explicit-f64, 100 points per x, uneven (derived)",
+    kind: "explicit-f64",
+    count: 200000,
+    seed: 17,
+    viewports: 80,
+    derive: ({ x, y }) => ({ x: x.map((_, i) => 1.7e12 + Math.floor(i / 100) ** 2 / 1024), y }),
+  },
 ];
 
 let failures = 0;

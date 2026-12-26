@@ -7,8 +7,8 @@ use crate::fixture::Mulberry32;
 use crate::header::{Mode, XInfo};
 use crate::reader::{Aligned, Columns, Reader, Record, Source, View, ViewMode};
 use crate::reference::{
-    choose_level, explicit_edges, reference_polyline, reference_uniform_ladder, uniform_edges,
-    RefScan,
+    choose_level, d0_from_counts, explicit_edges, reference_polyline, reference_uniform_ladder,
+    uniform_edges, RefScan,
 };
 
 /// What to check.
@@ -423,14 +423,7 @@ fn verify_explicit_levels<S: Source>(
     if let Some(base) = options.ladder_base {
         let mut expected: Vec<f64> = Vec::new();
         if ladder {
-            let limit = n.div_ceil(base);
-            let mut d0 = None;
-            for p in 1..=52 {
-                if widths[p] > 0.0 && counts[p] <= limit {
-                    d0 = Some(widths[p]);
-                }
-            }
-            if let Some(d0) = d0 {
+            if let Some(d0) = d0_from_counts(&widths, &counts, n.div_ceil(base)) {
                 for first in [d0, 1.5 * d0] {
                     let mut width = first;
                     // A width has two or more non-empty buckets exactly when it
@@ -697,21 +690,26 @@ fn range_viewport<S: Source>(
             } else {
                 choose_level(&buckets, spc)
             };
+            let mut approximate = None;
             if let Some(level) = level {
                 // Whole buckets, from the one holding sample b_0 to the last
                 // one starting before b_width.
                 let bucket = buckets[level] as u64;
-                let mut scan = RefScan::uniform_edges(start, step, edges, Some(bucket));
+                let mut scan = RefScan::uniform_edges(start, step, edges.clone(), Some(bucket));
                 let lo = b0 / bucket * bucket;
                 let hi = b1.div_ceil(bucket).saturating_mul(bucket).min(n);
                 feed(reader, &mut scan, lo, hi.max(lo))?;
+                // `None` when a bucket is too wide for its column: raw instead.
+                approximate = scan.finish_approximate().map(|columns| (level, columns));
+            }
+            if let Some((level, columns)) = approximate {
                 compare(
                     report,
                     &what,
                     &view,
                     ViewMode::Approximate,
                     Some(level),
-                    &scan.finish(),
+                    &columns,
                 );
             } else {
                 let mut scan = RefScan::uniform_edges(start, step, edges, None);
@@ -760,6 +758,7 @@ fn range_viewport<S: Source>(
             } else {
                 choose_level(&buckets, column)
             };
+            let mut approximate = None;
             if let Some(level) = level {
                 let origin = header.origin.unwrap_or(0.0);
                 let d = buckets[level];
@@ -770,15 +769,19 @@ fn range_viewport<S: Source>(
                 let lo = first_index(reader, |x| index(x) >= k_first)?;
                 let k_last = index(reader.read_x(i1 - 1, i1)?[0]);
                 let hi = first_index(reader, |x| index(x) > k_last)?;
-                let mut scan = RefScan::explicit_edges(edges, Some((origin, d)));
+                let mut scan = RefScan::explicit_edges(edges.clone(), Some((origin, d)));
                 feed(reader, &mut scan, lo, hi.max(lo))?;
+                // `None` when a bucket is too wide for its column: raw instead.
+                approximate = scan.finish_approximate().map(|columns| (level, columns));
+            }
+            if let Some((level, columns)) = approximate {
                 compare(
                     report,
                     &what,
                     &view,
                     ViewMode::Approximate,
                     Some(level),
-                    &scan.finish(),
+                    &columns,
                 );
             } else {
                 let mut scan = RefScan::explicit_edges(edges, None);

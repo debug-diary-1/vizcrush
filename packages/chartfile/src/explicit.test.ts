@@ -158,9 +158,11 @@ describe("explicit files against a brute-force M4", () => {
             `raw ${label}`,
           );
 
-          // Never raw by count; raw all the same when no level is fine enough.
+          // Never raw by count; raw all the same when a bucket is too wide for the columns.
           const approx = await file.view({ xMin: a, xMax: b, width }, { rawLimit: -1 });
-          const level = approximateLevel(header.levels, (b - a) / width);
+          const level = approximateLevel(header.levels, (b - a) / width, n, edges, (d) =>
+            explicitLevel(x, origin, d),
+          );
           if (level < 0) {
             expect(approx.mode, label).toBe("raw");
             expectView(
@@ -200,7 +202,10 @@ describe("explicit files against a brute-force M4", () => {
       // Sit exactly on the boundary every other time.
       const rawLimit = i % 2 === 0 ? points : points - 1;
       const view = await file.view({ xMin: a, xMax: b, width }, { rawLimit });
-      const fine = approximateLevel(file.header.levels, (b - a) / width) >= 0;
+      const fine =
+        approximateLevel(file.header.levels, (b - a) / width, x.length, edges, (d) =>
+          explicitLevel(x, x[0], d),
+        ) >= 0;
       expect(view.mode, `${i}: ${points} points, limit ${rawLimit}`).toBe(
         points <= rawLimit || !fine ? "raw" : "approximate",
       );
@@ -225,8 +230,6 @@ describe("explicit files against a brute-force M4", () => {
       const view = await file.view({ xMin, xMax, width }, { rawLimit: 0 });
       if (view.mode !== "approximate") continue;
       seen++;
-      // Never buckets wider than a column.
-      expect(file.header.levels[view.level!].bucket).toBeLessThanOrEqual((xMax - xMin) / width);
       const edges = explicitEdges(xMin, xMax, width);
       const truth = bruteRaw(series, edges, (p) => x[p]);
       const drawn = view.columns;
@@ -251,6 +254,49 @@ describe("explicit files against a brute-force M4", () => {
     expect(straddled).toBeGreaterThan(5);
   });
 
+  test("approximate: a wide bucket is allowed when its points share an x, and forces raw when they spread", async () => {
+    // 200 timestamps with 1,000 points each: a bucket is one timestamp.
+    const n = 200_000;
+    const x = Float64Array.from({ length: n }, (_, i) => 1.7e12 + Math.floor(i / 1000));
+    const y = Int16Array.from({ length: n }, (_, i) => ((i * 7919) % 2001) - 1000);
+    const ticks = await openExplicit(x, y);
+    const viewport = { xMin: 1.7e12 + 50.5, xMax: 1.7e12 + 60.5, width: 100 };
+    const view = await ticks.file.view(viewport);
+    expect(view.mode).toBe("approximate");
+    expect(view.visiblePoints).toBe(10_000);
+    // Columns are ten times narrower than the finest bucket, yet nothing is
+    // misplaced: the answer equals the raw reduction, from ten records.
+    const edges = explicitEdges(viewport.xMin, viewport.xMax, viewport.width);
+    expect(
+      sameColumns(
+        view.columns,
+        bruteRaw(ticks.series, edges, (p) => x[p]),
+      ),
+    ).toBeNull();
+    expect(view.bytesFetched).toBeLessThan(40_000);
+
+    // Evenly spread points: a bucket of the finest level covers many columns.
+    const m = 20_000;
+    const spread = Float64Array.from({ length: m }, (_, i) => i);
+    const even = await openExplicit(spread, y.subarray(0, m));
+    const zoomed = { xMin: 1000, xMax: 1100, width: 50 };
+    const raw = await even.file.view(zoomed, { rawLimit: 0 });
+    expect(raw.mode).toBe("raw");
+    expect(raw.visiblePoints).toBe(100);
+    expectView(
+      raw,
+      bruteRaw(even.series, explicitEdges(1000, 1100, 50), (p) => spread[p]),
+      "spread",
+    );
+    // The same level is fine once a column is as wide as a bucket.
+    const finest = even.file.header.levels[even.file.header.levels.length - 1].bucket;
+    const wide = await even.file.view(
+      { xMin: 1000, xMax: 1000 + 50 * finest, width: 50 },
+      { rawLimit: 0 },
+    );
+    expect(wide.mode).toBe("approximate");
+  });
+
   test("property: any viewport matches the brute force in the mode the reader reports", async () => {
     const { x, y } = makeSeries("i32", 6000, 21);
     const { file, series } = await openExplicit(x, y);
@@ -269,7 +315,13 @@ describe("explicit files against a brute-force M4", () => {
           fc.pre(xMax > xMin);
           const view = await file.view({ xMin, xMax, width }, { rawLimit });
           const edges = explicitEdges(xMin, xMax, width);
-          const level = approximateLevel(header.levels, (xMax - xMin) / width);
+          const level = approximateLevel(
+            header.levels,
+            (xMax - xMin) / width,
+            x.length,
+            edges,
+            (d) => explicitLevel(x, header.origin, d),
+          );
           if (view.mode === "approximate") expect(view.level).toBe(level);
           expect(view.mode).toBe(
             held(x, edges[0], edges[width]) <= rawLimit || level < 0 ? "raw" : "approximate",
@@ -398,7 +450,10 @@ describe("explicit files against a brute-force M4", () => {
       for (const rawLimit of [64 * width, points, points - 1, Infinity, -1]) {
         const view = await file.view({ xMin: a, xMax: b, width }, { rawLimit });
         const label = `[${a}, ${b}) width=${width} rawLimit=${rawLimit} points=${points}`;
-        const fine = approximateLevel(header.levels, (b - a) / width) >= 0;
+        const fine =
+          approximateLevel(header.levels, (b - a) / width, n, edges, (d) =>
+            explicitLevel(x, header.origin, d),
+          ) >= 0;
         expect(view.mode, label).toBe(points <= rawLimit || !fine ? "raw" : "approximate");
         const expected =
           view.mode === "raw"
