@@ -370,39 +370,74 @@ fn stage(target: &Path, replaces: Option<&fs::Metadata>) -> io::Result<(File, Pa
     ))
 }
 
-impl Output {
-    fn create(dest: &Path) -> Result<Output, Failure> {
-        let cannot = |why: String| Failure::Run(format!("cannot create {}: {why}", dest.display()));
-        let in_place = || -> Result<Output, Failure> {
-            Ok(Output {
-                file: File::create(dest).map_err(|e| cannot(e.to_string()))?,
-                temp: None,
-                target: dest.to_path_buf(),
-            })
-        };
-        // What is at the destination decides where the chart is written.
-        let (target, replaces) = match fs::symlink_metadata(dest) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (dest.to_path_buf(), None),
-            Err(e) => return Err(cannot(e.to_string())),
-            Ok(meta) if meta.file_type().is_file() => (dest.to_path_buf(), Some(meta)),
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let named = fs::metadata(dest).map_err(|e| {
-                    cannot(format!(
-                        "it is a symbolic link and the file it names cannot be used ({e})"
-                    ))
-                })?;
-                if named.is_dir() {
-                    return Err(cannot("it names a directory".to_string()));
-                }
-                if !named.is_file() {
-                    return in_place();
-                }
-                let target = fs::canonicalize(dest)
-                    .map_err(|e| cannot(format!("the symbolic link cannot be resolved ({e})")))?;
-                (target, Some(named))
+/// Where the chart for a destination is written.
+enum Placement {
+    /// In a new file beside `target`, renamed onto it at the end. `replaces`
+    /// describes the file that is there now, if any.
+    Staged {
+        target: PathBuf,
+        replaces: Option<fs::Metadata>,
+    },
+    /// Straight into the destination: a device, a pipe, another special file.
+    InPlace,
+}
+
+/// Decide where the chart for `dest` goes from what is there now. Nothing
+/// is opened: opening a pipe for writing waits for a reader, and a command
+/// line that turns out to be wrong must not wait for anything.
+fn placement(dest: &Path) -> Result<Placement, Failure> {
+    let cannot = |why: String| Failure::Run(format!("cannot create {}: {why}", dest.display()));
+    match fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Placement::Staged {
+            target: dest.to_path_buf(),
+            replaces: None,
+        }),
+        Err(e) => Err(cannot(e.to_string())),
+        Ok(meta) if meta.file_type().is_file() => Ok(Placement::Staged {
+            target: dest.to_path_buf(),
+            replaces: Some(meta),
+        }),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let named = fs::metadata(dest).map_err(|e| {
+                cannot(format!(
+                    "it is a symbolic link and the file it names cannot be used ({e})"
+                ))
+            })?;
+            if named.is_dir() {
+                return Err(cannot("it names a directory".to_string()));
             }
-            Ok(meta) if meta.is_dir() => return Err(cannot("it is a directory".to_string())),
-            Ok(_) => return in_place(),
+            if !named.is_file() {
+                return Ok(Placement::InPlace);
+            }
+            let target = fs::canonicalize(dest)
+                .map_err(|e| cannot(format!("the symbolic link cannot be resolved ({e})")))?;
+            Ok(Placement::Staged {
+                target,
+                replaces: Some(named),
+            })
+        }
+        Ok(meta) if meta.is_dir() => Err(cannot("it is a directory".to_string())),
+        Ok(_) => Ok(Placement::InPlace),
+    }
+}
+
+impl Output {
+    /// Open the output for `dest`. With `must_stage` (the chart will be
+    /// read back before it is put in place) a destination that is written
+    /// in place is refused, before it is opened.
+    fn create(dest: &Path, must_stage: bool) -> Result<Output, Failure> {
+        let (target, replaces) = match placement(dest)? {
+            Placement::Staged { target, replaces } => (target, replaces),
+            Placement::InPlace if must_stage => return usage(NOT_STAGED),
+            Placement::InPlace => {
+                let file = File::create(dest)
+                    .map_err(|e| Failure::Run(format!("cannot create {}: {e}", dest.display())))?;
+                return Ok(Output {
+                    file,
+                    temp: None,
+                    target: dest.to_path_buf(),
+                });
+            }
         };
         match stage(&target, replaces.as_ref()) {
             Ok((file, temp)) => Ok(Output {
@@ -496,6 +531,12 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
         return usage(format!("unexpected argument {:?}", args.positional[0]));
     }
     let out_path = PathBuf::from(args.required("--out")?);
+    // --verify reads the new chart back, which a device or a pipe does not
+    // allow: say so now, before any input is read or the output is opened.
+    let verify_new = args.has("--verify");
+    if verify_new && matches!(placement(&out_path)?, Placement::InPlace) {
+        return usage(NOT_STAGED);
+    }
     let mut options = BuildOptions::default();
     if let Some(base) = args.unsigned("--base")? {
         check_base(base)?;
@@ -595,15 +636,12 @@ fn cmd_build(raw: &[String]) -> Result<(), Failure> {
         Some(x_path) => Some(open_input(&x_path.to_string_lossy())?),
         None => None,
     };
-    let mut out = Output::create(&out_path)?;
     // --verify re-reads the finished chart before it replaces anything.
-    let check = args.has("--verify").then(|| VerifyOptions {
+    let check = verify_new.then(|| VerifyOptions {
         ladder_base: Some(options.base),
         ..VerifyOptions::default()
     });
-    if check.is_some() && out.temp.is_none() {
-        return usage(NOT_STAGED);
-    }
+    let mut out = Output::create(&out_path, check.is_some())?;
     let summary = match (&mut x_file, uniform) {
         (Some(x_file), _) => build_explicit(x_file, &mut y_file, dtype, &options, &mut out.file)?,
         (None, Some((start, step))) => {
@@ -957,7 +995,7 @@ mod tests {
             fs::write(dir.path().join(name), "someone else's").unwrap();
         }
         let before = listing(dir.path());
-        let failure = match Output::create(&dest) {
+        let failure = match Output::create(&dest, false) {
             Err(failure) => message(failure),
             Ok(_) => panic!("the destination was opened"),
         };
@@ -977,7 +1015,7 @@ mod tests {
             let name = format!(".new.vzc.tmp-{}-{attempt}", std::process::id());
             fs::write(dir.path().join(name), "taken").unwrap();
         }
-        assert!(Output::create(&fresh).is_err());
+        assert!(Output::create(&fresh, false).is_err());
         assert!(!fresh.exists());
     }
 
@@ -1038,7 +1076,7 @@ mod tests {
         let level = reader.header().levels[0].clone();
         drop(reader);
         damaged[level.offset as usize + 8] ^= 0x7f;
-        let mut out = Output::create(&dest).unwrap();
+        let mut out = Output::create(&dest, false).unwrap();
         out.file.write_all(&damaged).unwrap();
         let failure = message(out.finish(Some(&options)).unwrap_err());
         assert!(failure.contains("did not verify"), "{failure}");
@@ -1047,7 +1085,7 @@ mod tests {
         assert_eq!(listing(dir.path()), vec!["out.vzc".to_string()]);
 
         // Something that is not a chart at all.
-        let mut out = Output::create(&dest).unwrap();
+        let mut out = Output::create(&dest, false).unwrap();
         out.file.write_all(b"not a chart").unwrap();
         let failure = message(out.finish(Some(&options)).unwrap_err());
         assert!(failure.contains("did not verify"), "{failure}");
@@ -1056,14 +1094,14 @@ mod tests {
 
         // Without the check the same bytes are put in place: the check is
         // what stopped them.
-        let mut out = Output::create(&dest).unwrap();
+        let mut out = Output::create(&dest, false).unwrap();
         out.file.write_all(&damaged).unwrap();
         out.finish(None).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), damaged);
 
         // A good chart passes the check and replaces the damaged one.
         let good = chart(2000);
-        let mut out = Output::create(&dest).unwrap();
+        let mut out = Output::create(&dest, false).unwrap();
         out.file.write_all(&good).unwrap();
         out.finish(Some(&options)).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), good);

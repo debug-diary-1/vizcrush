@@ -207,7 +207,12 @@
           const withIndex = await timeViews(indexed, requests, {}, repeatedWindows);
           // The baseline is asked for the JS backend, as in the Node script, so
           // the WASM boundary copy is not counted against it.
-          const withoutIndex = await timeViews(plain, requests, { backend: "js" }, false);
+          // A row of repeated windows times both sessions under the same
+          // condition: the baseline is flushed before each call as well. The
+          // single window is left as it has always been timed, flushed for
+          // the index only, which if anything counts against the index.
+          const baselineFlushed = repeatedWindows && !singleWindow;
+          const withoutIndex = await timeViews(plain, requests, { backend: "js" }, baselineFlushed);
           if (
             withIndex.result.visiblePoints < span ||
             withIndex.result.visiblePoints !== withoutIndex.result.visiblePoints
@@ -217,12 +222,12 @@
           views.push({
             visiblePoints: span,
             windows: singleWindow
-              ? "one window, caches flushed before each call"
+              ? "one window, caches flushed before each indexed call, baseline calls not flushed"
               : repeatedWindows
-                ? `${distinctWindows} windows repeated over ${SAMPLES} timed calls, caches flushed before each call`
+                ? `${distinctWindows} windows repeated over ${SAMPLES} timed calls, caches flushed before each call of both sessions`
                 : "fresh seeded windows",
             ...(repeatedWindows && !singleWindow
-              ? { distinctWindows, timedCallsOnRepeatedWindows: timedRepeats }
+              ? { distinctWindows, timedCallsOnRepeatedWindows: timedRepeats, baselineFlushed }
               : {}),
             indexMedianMs: withIndex.medianMs,
             indexP95Ms: withIndex.p95Ms,

@@ -19,6 +19,63 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A directory that belongs to one test of one run. Its name is new (the
+/// creation fails rather than share a directory with another run of this
+/// test binary), and dropping it removes it, with whatever a test locked
+/// inside it unlocked first: also when the test fails on the way.
+struct Workspace {
+    dir: PathBuf,
+    locked: Vec<PathBuf>,
+}
+
+fn workspace(label: &str) -> Workspace {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&base).unwrap();
+    for attempt in 0..10_000 {
+        let dir = base.join(format!("cli-{label}-{}-{attempt}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                return Workspace {
+                    dir,
+                    locked: Vec::new(),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create {dir:?}: {e}"),
+        }
+    }
+    panic!("no free workspace name for {label}");
+}
+
+impl Workspace {
+    /// Take write permission from a directory inside the workspace until
+    /// the workspace is dropped.
+    #[cfg(unix)]
+    fn lock(&mut self, dir: &std::path::Path) {
+        self.locked.push(dir.to_path_buf());
+        set_mode(dir, 0o555);
+    }
+}
+
+impl std::ops::Deref for Workspace {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.dir
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for dir in &self.locked {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn path(dir: &std::path::Path, name: &str) -> String {
     dir.join(name).to_string_lossy().into_owned()
 }
@@ -720,11 +777,7 @@ fn vzc_without_privilege(locked: &std::path::Path) -> Option<Runner> {
 #[cfg(unix)]
 #[test]
 fn a_build_that_cannot_stage_leaves_the_destination_alone() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-locked");
-    if root.join("d").exists() {
-        set_mode(&root.join("d"), 0o755);
-    }
-    let dir = scratch("locked");
+    let mut dir = workspace("locked");
     set_mode(&dir, 0o755);
     let y = path(&dir, "y.raw");
     i32_column(&y, 1000);
@@ -737,12 +790,11 @@ fn a_build_that_cannot_stage_leaves_the_destination_alone() {
     let old = std::fs::read(&out).unwrap();
     // The chart may be written by anyone; its directory takes no new files.
     set_mode(std::path::Path::new(&out), 0o666);
-    set_mode(&locked, 0o555);
+    dir.lock(&locked);
     let listing = names(&locked);
 
     let Some(run) = vzc_without_privilege(&locked) else {
         eprintln!("skipped: no way to run vzc without privilege over {locked:?}");
-        set_mode(&locked, 0o755);
         return;
     };
     // A build that would succeed, one that fails after the output is
@@ -772,13 +824,12 @@ fn a_build_that_cannot_stage_leaves_the_destination_alone() {
         );
         assert_eq!(names(&locked), listing);
     }
-    set_mode(&locked, 0o755);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_symbolic_link_output_keeps_the_link_and_replaces_its_target() {
-    let dir = scratch("link");
+    let dir = workspace("link");
     let y = path(&dir, "y.raw");
     i32_column(&y, 1000);
     let nan = path(&dir, "nan.raw");
@@ -867,7 +918,7 @@ fn a_symbolic_link_output_keeps_the_link_and_replaces_its_target() {
 #[test]
 fn a_device_is_written_in_place() {
     use std::os::unix::fs::FileTypeExt;
-    let dir = scratch("device");
+    let dir = workspace("device");
     let y = path(&dir, "y.raw");
     i32_column(&y, 1000);
     let is_device = || {
@@ -933,7 +984,7 @@ fn a_device_is_written_in_place() {
 
 #[test]
 fn build_verify_checks_the_new_chart_before_it_replaces_the_old_one() {
-    let dir = scratch("build-verify");
+    let dir = workspace("build-verify");
     let y = path(&dir, "y.raw");
     i32_column(&y, 20_000);
     let out = path(&dir, "out.vzc");
@@ -980,4 +1031,123 @@ fn build_verify_checks_the_new_chart_before_it_replaces_the_old_one() {
             "y.raw".to_string()
         ]
     );
+}
+
+/// Run `vzc` and wait at most `limit` for it: a command that hangs is
+/// killed and fails the test instead of stalling the suite.
+fn vzc_within(limit: std::time::Duration, args: &[&str]) -> Output {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vzc"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run vzc");
+    let began = std::time::Instant::now();
+    loop {
+        match child.try_wait().expect("wait for vzc") {
+            Some(_) => return child.wait_with_output().expect("collect vzc output"),
+            None if began.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("vzc {args:?} had not finished after {limit:?}");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_with_a_pipe_as_output_is_refused_before_the_pipe_is_opened() {
+    use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
+    use std::time::Duration;
+    let limit = Duration::from_secs(20);
+    let dir = workspace("fifo");
+    let y = path(&dir, "y.raw");
+    i32_column(&y, 1000);
+    let csv = path(&dir, "in.csv");
+    let text: String = (0..100).map(|i| format!("{i},{}\n", i % 7)).collect();
+    std::fs::write(&csv, text).unwrap();
+    let fifo = path(&dir, "out.fifo");
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success());
+    let link = path(&dir, "link.vzc");
+    std::os::unix::fs::symlink(&fifo, &link).unwrap();
+    let is_fifo = || {
+        std::fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    };
+    assert!(is_fifo());
+    let listing = names(&dir);
+
+    // Nobody reads the pipe: opening it for writing would wait for ever.
+    // The command line is wrong, and must be refused without opening it.
+    let raw = [
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "--verify", "-o",
+    ];
+    let from_csv = [
+        "build", "--csv", &csv, "--x-col", "0", "--y-col", "1", "--verify", "-o",
+    ];
+    for (command, output) in [(&raw[..], &fifo), (&raw[..], &link), (&from_csv[..], &fifo)] {
+        let mut args = command.to_vec();
+        args.push(output);
+        let result = vzc_within(limit, &args);
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&result)
+        );
+        assert!(
+            stderr(&result).contains("--verify needs"),
+            "{}",
+            stderr(&result)
+        );
+        assert!(is_fifo());
+        // Nothing was converted or staged on the way to the refusal.
+        assert_eq!(names(&dir), listing);
+    }
+
+    // Without --verify a pipe is still written in place. The test holds it
+    // open (for reading and writing, which does not wait), so the build
+    // does not wait for a reader either; the chart fits in the pipe.
+    let regular = path(&dir, "regular.vzc");
+    ok(&[
+        "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &regular,
+    ]);
+    let expected = std::fs::read(&regular).unwrap();
+    assert!(expected.len() < 60_000, "the chart must fit in a pipe");
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    let result = vzc_within(
+        limit,
+        &[
+            "build", "--y", &y, "--dtype", "i32", "--start", "0", "--step", "1", "-o", &fifo,
+        ],
+    );
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(is_fifo(), "the pipe was replaced by a file");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let wanted = expected.len();
+    std::thread::spawn(move || {
+        let mut bytes = vec![0u8; wanted];
+        let read = pipe.read_exact(&mut bytes).map(|()| bytes);
+        let _ = sender.send(read);
+    });
+    let written = receiver
+        .recv_timeout(limit)
+        .expect("the chart did not arrive in the pipe")
+        .unwrap();
+    assert!(written == expected, "the pipe got a different chart");
 }

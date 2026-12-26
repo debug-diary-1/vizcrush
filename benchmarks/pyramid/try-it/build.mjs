@@ -25,9 +25,10 @@
 // files as they were: those of the last good build, or none. That holds for a
 // failure while they are moved, too: the ones already replaced are put back.
 // One build writes to a folder at a time; a second one stops with a message
-// rather than clear away what the first is building. release.mjs has both,
-// and says what is not atomic: for the few milliseconds the files are moved,
-// a reader of the folder can get one new file and one old.
+// rather than clear away what the first is building, and so does a build that
+// finds the lock of one that was killed: that lock is deleted by hand.
+// release.mjs has both, and says what is not atomic: for the few milliseconds
+// the files are moved, a reader of the folder can get one new file and one old.
 
 import { spawnSync } from "node:child_process";
 import {
@@ -64,10 +65,29 @@ if (!existsSync(readerEntry)) {
   );
 }
 mkdirSync(out, { recursive: true });
-// One build per output folder: a second one stops here.
+// One build per output folder: a second one stops here, and so does any
+// build while a lock is in the folder. A lock is never taken over; one left
+// by a build that was killed is deleted by hand, as the message says.
 const lock = acquireLock(out);
 let scratch = null;
 let staging = null;
+const leave = () => {
+  if (scratch) rmSync(scratch, { recursive: true, force: true });
+  if (staging) rmSync(staging, { recursive: true, force: true });
+  lock.release();
+};
+// Stopped from the keyboard or asked to end: give the folder back first, so
+// that the next build finds no lock. The files are put in place in one
+// synchronous step, which a signal handled here cannot interrupt.
+for (const [signal, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+]) {
+  process.once(signal, () => {
+    leave();
+    process.exit(code);
+  });
+}
 
 try {
   // What a killed build left behind is cleared first; what a build that is
@@ -201,7 +221,5 @@ try {
     );
   }
 } finally {
-  if (scratch) rmSync(scratch, { recursive: true, force: true });
-  if (staging) rmSync(staging, { recursive: true, force: true });
-  lock.release();
+  leave();
 }

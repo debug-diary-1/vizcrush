@@ -55,9 +55,17 @@ describe("the lock on an output folder", () => {
 
   it("is held by one build at a time", () => {
     const first = acquireLock(out, { pid: 4242, alive: () => true });
-    expect(() => acquireLock(out, { pid: 4343, alive: () => true })).toThrow(
-      /another build \(process 4242\) is writing/u,
-    );
+    const lock = join(out, LOCK_NAME);
+    let refusal;
+    try {
+      acquireLock(out, { pid: 4343, alive: () => true });
+    } catch (error) {
+      refusal = error.message;
+    }
+    // The lock by its path, its owner, whether the owner runs, and what to do.
+    expect(refusal).toContain(lock);
+    expect(refusal).toMatch(/made by process 4242, which is still running/u);
+    expect(refusal).toMatch(/If the build that made it is gone, delete /u);
     first.assertHeld();
     first.release();
     expect(hidden()).toEqual([]);
@@ -65,11 +73,19 @@ describe("the lock on an output folder", () => {
     second.release();
   });
 
-  it("is taken over from a process that is gone, and only from one", () => {
+  it("is not taken over from a process that is gone: it says so and leaves the lock", () => {
     expect(processIsAlive(process.pid)).toBe(true);
     expect(processIsAlive(GONE)).toBe(false);
     acquireLock(out, { pid: GONE });
     // Left behind: its owner never released it.
+    const left = readFileSync(join(out, LOCK_NAME), "utf8");
+    expect(() => acquireLock(out)).toThrow(
+      new RegExp(`made by process ${GONE}, which is not running any more\\. If the build`, "u"),
+    );
+    expect(readFileSync(join(out, LOCK_NAME), "utf8")).toBe(left);
+    expect(hidden()).toEqual([LOCK_NAME]);
+    // Deleted by hand, as the message says: the next build takes the folder.
+    rmSync(join(out, LOCK_NAME));
     const next = acquireLock(out);
     next.assertHeld();
     expect(JSON.parse(readFileSync(join(out, LOCK_NAME), "utf8")).pid).toBe(process.pid);
@@ -77,11 +93,36 @@ describe("the lock on an output folder", () => {
     expect(hidden()).toEqual([]);
   });
 
-  it("says so when it was replaced, and does not remove a lock that is not its own", () => {
-    const mine = acquireLock(out, { pid: 4242, alive: () => false });
-    // Another build judged it stale and took it.
-    const other = acquireLock(out, { pid: 4343, alive: () => false });
-    expect(() => mine.assertHeld()).toThrow(/another build took/u);
+  it("leaves a live lock alone when two builds find the same dead owner", () => {
+    acquireLock(out, { pid: GONE });
+    // The second build is asking whether the owner is alive when the first
+    // build comes by. Neither may remove what it found, so neither can remove
+    // a lock the other has taken since.
+    let first = "not tried";
+    const second = () =>
+      acquireLock(out, {
+        pid: 5002,
+        alive: () => {
+          try {
+            acquireLock(out, { pid: 5001, alive: () => false });
+            first = "took the folder";
+          } catch {
+            first = "refused";
+          }
+          return false;
+        },
+      });
+    expect(second).toThrow(/is not running any more/u);
+    expect(first).toBe("refused");
+    expect(JSON.parse(readFileSync(join(out, LOCK_NAME), "utf8")).pid).toBe(GONE);
+  });
+
+  it("says so when its lock was deleted, and does not remove a lock that is not its own", () => {
+    const mine = acquireLock(out, { pid: 4242 });
+    // Deleted by hand while that build ran, and another build started.
+    rmSync(join(out, LOCK_NAME));
+    const other = acquireLock(out, { pid: 4343 });
+    expect(() => mine.assertHeld()).toThrow(/no longer this build's/u);
     mine.release();
     other.assertHeld();
     other.release();
@@ -90,7 +131,7 @@ describe("the lock on an output folder", () => {
 
   it("refuses a lock file it cannot read rather than delete it", () => {
     writeFileSync(join(out, LOCK_NAME), "not a lock");
-    expect(() => acquireLock(out)).toThrow(/does not name a build/u);
+    expect(() => acquireLock(out)).toThrow(/does not name the process that made it/u);
     expect(readFileSync(join(out, LOCK_NAME), "utf8")).toBe("not a lock");
   });
 });

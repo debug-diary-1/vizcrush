@@ -78,7 +78,7 @@
     },
     {
       "visiblePoints": 20000000,
-      "windows": "one window, caches flushed before each call",
+      "windows": "one window, caches flushed before each indexed call, baseline calls not flushed",
       "indexMedianMs": 0.6824194999990141,
       "indexP95Ms": 0.7716700000000856,
       "indexMinMs": 0.5431019999996352,

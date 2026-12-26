@@ -12,7 +12,7 @@
 //     renames take, a reader can get one new file and one old. So can a
 //     reader after a build is killed in those milliseconds (a build that is
 //     stopped cannot put anything back); the next build that succeeds
-//     replaces all of them.
+//     replaces all of them, once the lock the killed one left is deleted.
 
 import {
   copyFileSync,
@@ -43,13 +43,15 @@ export function processIsAlive(pid) {
 }
 
 /**
- * Take the output folder for one build. Throws when a build that is still
- * running holds it; a lock left by a process that is gone is taken over.
+ * Take the output folder for one build: one exclusive create of a file that
+ * names its owner. If the file is there, this throws, whoever made it. The
+ * message names the file and its owner's process id and says whether that
+ * process still seems to be running, and a lock whose build is gone is
+ * deleted by hand.
  *
- * The lock is a file that names its owner. Taking over a stale one is a
- * delete followed by a create, and two builds that start at the same instant
- * can both get past it; `assertHeld()`, called before the files are put in
- * place, stops the one whose lock was replaced.
+ * A stale lock is never taken over here. Deciding that an owner is gone and
+ * removing its lock are two steps, and a second build that decided the same
+ * a moment earlier may have put a live lock in place between them.
  *
  * @param {string} out
  * @param {{ pid?: number, alive?: (pid: number) => boolean }} [options]
@@ -72,48 +74,41 @@ export function acquireLock(out, { pid = process.pid, alive = processIsAlive } =
   const candidate = `${path}.${pid}.${Math.random().toString(36).slice(2)}`;
   writeFileSync(candidate, mine);
   try {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        linkSync(candidate, path);
-        return {
-          path,
-          assertHeld() {
-            if (!held()) {
-              throw new Error(
-                `another build took ${path} while this one was running: nothing was replaced`,
-              );
-            }
-          },
-          release() {
-            if (held()) rmSync(path, { force: true });
-          },
-        };
-      } catch (error) {
-        if (error.code !== "EEXIST") throw error;
-      }
-      let owner = null;
-      try {
-        owner = JSON.parse(readFileSync(path, "utf8"));
-      } catch {
-        // Released between the two calls, or not a lock of ours: see below.
-      }
-      if (owner === null && existsSync(path)) {
-        throw new Error(
-          `${path} exists and does not name a build: delete it if no build is running`,
-        );
-      }
-      if (owner !== null && (!Number.isInteger(owner.pid) || alive(owner.pid))) {
-        throw new Error(
-          `another build (process ${owner.pid}) is writing to ${out}: wait for it, or delete ${path} if it is not running any more`,
-        );
-      }
-      // Its owner is gone.
-      rmSync(path, { force: true });
+    linkSync(candidate, path);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    let owner = null;
+    try {
+      owner = JSON.parse(readFileSync(path, "utf8"));
+    } catch {
+      // Not a lock this wrote, or released since the link was refused.
     }
-    throw new Error(`could not take ${path}: other builds keep taking it`);
+    const state = !existsSync(path)
+      ? "was there a moment ago and has just been released"
+      : !Number.isInteger(owner?.pid)
+        ? "does not name the process that made it"
+        : alive(owner.pid)
+          ? `was made by process ${owner.pid}, which is still running: wait for that build to finish`
+          : `was made by process ${owner.pid}, which is not running any more`;
+    throw new Error(
+      `${out} is locked for a build: ${path} ${state}. If the build that made it is gone, delete ${path} and run this again`,
+      { cause: error },
+    );
   } finally {
     rmSync(candidate, { force: true });
   }
+  return {
+    path,
+    /** Throws unless the lock is still this build's (someone deleted it by hand). */
+    assertHeld() {
+      if (!held()) {
+        throw new Error(`${path} is no longer this build's: nothing was replaced`);
+      }
+    },
+    release() {
+      if (held()) rmSync(path, { force: true });
+    },
+  };
 }
 
 /**

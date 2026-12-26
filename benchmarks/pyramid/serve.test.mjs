@@ -413,7 +413,15 @@ describe("server", () => {
       const pending = fetch(`${slowOrigin}/replaced.vzc`, {
         headers: { Range: "bytes=1000-4999" },
       });
-      await new Promise((done) => setTimeout(done, 50));
+      // Not after a guessed delay: once the server has the original file
+      // open. It logs a request when it has opened the file and read its
+      // size and tag from it, and only then starts the 150 ms wait.
+      const deadline = Date.now() + 10_000;
+      while (slow.log.entries.length === 0) {
+        if (Date.now() > deadline) throw new Error("the server never logged the request");
+        await new Promise((done) => setTimeout(done, 1));
+      }
+      expect(slow.log.entries[0]).toMatchObject({ path: "/replaced.vzc", status: 206 });
       writeFileSync(`${path}.next`, second);
       renameSync(`${path}.next`, path);
       const response = await pending;

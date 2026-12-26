@@ -195,7 +195,12 @@ for (const span of spans) {
   // the caches: the best case, given next to the flushed one.
   const repeated = repeatedWindows ? await timeViews(indexed, requests, {}, false) : null;
   const withIndex = await timeViews(indexed, requests, {}, repeatedWindows);
-  const withoutIndex = await timeViews(plain, requests, { backend: "js" }, false);
+  // A row of repeated windows times both sessions under the same condition:
+  // the baseline is flushed before each call as well. The single window is
+  // left as it has always been timed, flushed for the index only, which if
+  // anything counts against the index.
+  const baselineFlushed = repeatedWindows && !singleWindow;
+  const withoutIndex = await timeViews(plain, requests, { backend: "js" }, baselineFlushed);
   if (
     withIndex.result.visiblePoints < span ||
     withIndex.result.visiblePoints !== withoutIndex.result.visiblePoints
@@ -205,12 +210,12 @@ for (const span of spans) {
   views.push({
     visiblePoints: span,
     windows: singleWindow
-      ? "one window, caches flushed before each call"
+      ? "one window, caches flushed before each indexed call, baseline calls not flushed"
       : repeatedWindows
-        ? `${distinctWindows} windows repeated over ${SAMPLES} timed calls, caches flushed before each call`
+        ? `${distinctWindows} windows repeated over ${SAMPLES} timed calls, caches flushed before each call of both sessions`
         : "fresh seeded windows",
     ...(repeatedWindows && !singleWindow
-      ? { distinctWindows, timedCallsOnRepeatedWindows: timedRepeats }
+      ? { distinctWindows, timedCallsOnRepeatedWindows: timedRepeats, baselineFlushed }
       : {}),
     indexMedianMs: withIndex.medianMs,
     indexP95Ms: withIndex.p95Ms,
@@ -332,7 +337,7 @@ for (const view of views) {
 for (const view of repeatedRows) {
   console.log(
     `${view.visiblePoints.toLocaleString("en-US")} visible points: ${view.windows}; ` +
-      `asked without the flush it takes ${view.indexRepeatedMedianMs.toFixed(3)} ms ` +
+      `without the flush the indexed session takes ${view.indexRepeatedMedianMs.toFixed(3)} ms ` +
       `(p95 ${view.indexRepeatedP95Ms.toFixed(3)} ms)`,
   );
 }

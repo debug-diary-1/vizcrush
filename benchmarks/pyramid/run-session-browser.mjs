@@ -103,7 +103,7 @@ try {
   for (const view of repeatedRows) {
     console.log(
       `${view.visiblePoints.toLocaleString("en-US")} visible points: ${view.windows}; ` +
-        `asked without the flush it takes ${view.indexRepeatedMedianMs.toFixed(3)} ms ` +
+        `without the flush the indexed session takes ${view.indexRepeatedMedianMs.toFixed(3)} ms ` +
         `(p95 ${view.indexRepeatedP95Ms.toFixed(3)} ms)`,
     );
   }
