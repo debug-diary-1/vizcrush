@@ -100,11 +100,19 @@ node benchmarks/pyramid/session-index.bench.mjs            # Node
 node benchmarks/pyramid/run-session-browser.mjs            # Chromium, writes results/session-browser.json
 ```
 
-Both time `TimeSeriesSession.view` with `index: true` against the same session without it, at 10 thousand to 20 million visible points, 2,000 CSS pixels wide, 4 points per pixel, median of 15 after 3 warm-ups, on a generated random walk. The baseline is asked for the JS backend in both, so the WASM boundary copy is not counted against it.
+Both time `TimeSeriesSession.view` with `index: true` against the same session without it, at 10 thousand to 20 million visible points, 2,000 CSS pixels wide, 4 points per pixel, on a generated random walk (or, with `ticks`, irregular `x` with repeats). Each row is the median and 95th percentile of 30 calls, each on a viewport not asked for before, after warm-up; the speedup is the ratio of medians, and the load average is printed with it. The baseline is asked for the JS backend in both, so the WASM boundary copy is not counted against it.
 
 The browser run differs in one way. A browser clock is coarse (5 µs on a cross-origin isolated page, which this one is; 100 µs otherwise), so each sample is a batch of calls lasting at least 2 ms and the time is divided by the batch size. The batch sizes are in the results (`indexCallsPerSample`). It needs about 70 bytes of memory per point in the tab; `--points` lowers the size.
 
-## 5. Tests
+## 5. Measure the file against a scan
+
+```bash
+node benchmarks/pyramid/file-vs-lttb.bench.mjs <file.vzc> <raw.i32>
+```
+
+Opens the file on a new reader for every call and answers one aligned viewport of 2,000 columns, at 10 million, 100 million and 1 billion visible points, against `lttbCore` over the same samples held in memory. The scan is not charged for reading the samples and is not run above 100 million points.
+
+## 6. Tests
 
 ```bash
 npx vitest run benchmarks/pyramid

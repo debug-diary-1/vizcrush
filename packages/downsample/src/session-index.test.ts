@@ -6,11 +6,8 @@ import {
   type ViewportRequest,
   type ViewportResult,
 } from "./session.js";
-import {
-  TimeSeriesWorkerClient,
-  TimeSeriesWorkerError,
-  type TimeSeriesWorkerTransport,
-} from "./worker-client.js";
+import { RingMinMaxIndex } from "./session-index.js";
+import { TimeSeriesWorkerClient, type TimeSeriesWorkerTransport } from "./worker-client.js";
 import { installTimeSeriesWorkerHost, type TimeSeriesWorkerHostScope } from "./worker-host.js";
 
 interface Point {
@@ -564,14 +561,140 @@ describe("TimeSeriesSession with index", () => {
     );
   });
 
+  test("many columns over short blocks on a wrapped ring match the reference", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 500, max: 900 }),
+        fc.constantFrom(1, 2, 4),
+        fc.integer({ min: 0, max: 899 }),
+        // Whole steps keep column edges on timestamps; runs of zeros repeat
+        // one timestamp across several blocks.
+        fc.array(fc.constantFrom(0, 0, 0, 0, 1, 1, 2, 7), { minLength: 40, maxLength: 40 }),
+        fc.integer({ min: 140, max: 400 }),
+        fc.integer({ min: 1, max: 5 }),
+        async (capacity, blockSize, rotation, steps, budget, stretch) => {
+          const trio = new Trio(
+            { capacity, maxOutputPoints: 1_000, maxIngestionBatchPoints: capacity },
+            { blockSize },
+          );
+          const x = new Float64Array(capacity);
+          const y = new Float64Array(capacity);
+          let current = 0;
+          for (let index = 0; index < capacity; index += 1) {
+            current += steps[(index * 7 + Math.floor(index / 40)) % steps.length];
+            x[index] = current;
+            y[index] = ((index * 37) % 11) - 5;
+          }
+          // Load part, then append the rest and some more, so the ring wraps.
+          const split = rotation % capacity;
+          trio.load(x.subarray(0, split), y.subarray(0, split));
+          trio.append(x.subarray(split), y.subarray(split));
+          const again = x.subarray(0, split).map((value) => value + current);
+          trio.append(again, y.subarray(0, split));
+
+          const oldest = trio.retained[0].x;
+          const whole = await trio.check({
+            xMin: oldest,
+            xMax: trio.newestX,
+            widthCssPixels: budget,
+          });
+          // A span that is a whole multiple of the column count puts every
+          // edge on a whole number, and so on timestamps and block starts.
+          const columns = Math.floor((budget - whole.edgeNeighborPoints) / 4);
+          await trio.check({
+            xMin: oldest,
+            xMax: oldest + columns * stretch,
+            widthCssPixels: budget,
+          });
+          const inner = trio.retained[Math.floor(capacity / 4)].x;
+          await trio.check({
+            xMin: inner,
+            xMax: inner + (columns - 1) * stretch,
+            widthCssPixels: budget,
+          });
+          await trio.check({ xMin: inner + 0.5, xMax: trio.newestX + 3, widthCssPixels: budget });
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  test("a span too wide for a double goes to the unindexed path", async () => {
+    const options = { capacity: 400, maxOutputPoints: 20 };
+    const indexed = new TimeSeriesSession({ ...options, index: { blockSize: 4 } });
+    const plain = new TimeSeriesSession(options);
+    const input = randomWalk(randomSource(11), 400, -1e308, () => 5e305);
+    indexed.load(input.x, input.y);
+    plain.load(input.x, input.y);
+
+    // xMax - xMin is Infinity: there is no column width to speak of.
+    const request = { xMin: -1.5e308, xMax: 1.5e308, widthCssPixels: 20 };
+    const result = await indexed.view(request, { backend: "js" });
+    expect(result).toEqual(await plain.view(request, { backend: "js" }));
+    expect(result.reason).toBe("explicit-js");
+    expect(result.x).toHaveLength(20);
+    expect(result.visiblePoints).toBe(400);
+
+    // The widest span that still has a width is answered by the index.
+    const finite = await indexed.view(
+      { xMin: -8e307, xMax: 8e307, widthCssPixels: 20 },
+      { backend: "js" },
+    );
+    expect(finite.reason).toBe("index");
+    expect(finite.x.length).toBeGreaterThan(4);
+  });
+
+  test("the index finds the first extremes of any slot range after any rewrite", () => {
+    const random = randomSource(5);
+    for (const [capacity, blockSize] of [
+      [1, 1],
+      [37, 1],
+      [300, 2],
+      [1_000, 4],
+      [5_000, 64],
+    ]) {
+      const index = new RingMinMaxIndex(capacity, blockSize);
+      const x = new Float64Array(capacity);
+      const y = new Float64Array(capacity);
+      for (let round = 0; round < 6; round += 1) {
+        // Rewrite a stretch of slots, as an append does, then ask for ranges.
+        const from = round === 0 ? 0 : Math.floor(random() * capacity);
+        const to = round === 0 ? capacity : from + 1 + Math.floor(random() * (capacity - from));
+        for (let slot = from; slot < to; slot += 1) {
+          x[slot] = slot;
+          y[slot] = Math.round((random() - 0.5) * 6);
+        }
+        index.update(x, y, from, to);
+        expect(Array.from(index.firstX)).toEqual(
+          Array.from({ length: Math.ceil(capacity / blockSize) }, (_, block) => block * blockSize),
+        );
+        for (let query = 0; query < 200; query += 1) {
+          const low = Math.floor(random() * capacity);
+          const high = low + 1 + Math.floor(random() * (capacity - low));
+          let minSlot = low;
+          let maxSlot = low;
+          for (let slot = low + 1; slot < high; slot += 1) {
+            if (y[slot] < y[minSlot]) minSlot = slot;
+            if (y[slot] > y[maxSlot]) maxSlot = slot;
+          }
+          index.begin();
+          index.scan(y, low, high);
+          expect([index.minSlot, index.maxSlot]).toEqual([minSlot, maxSlot]);
+          expect([index.minValue, index.maxValue]).toEqual([y[minSlot], y[maxSlot]]);
+        }
+      }
+    }
+  });
+
   test("accounts for the index and reserves scratch only when it is needed", async () => {
     const options = { capacity: 1_000_000, maxOutputPoints: 8_000, maxIngestionBatchPoints: 100 };
     const session = new TimeSeriesSession({ ...options, index: true });
     const bytes = session.state.bufferBytes;
     expect(bytes.scratchCapacityBytes).toBe(0);
     expect(bytes.indexCapacityBytes).toBeGreaterThan(0);
-    // Default blocks of 64: 32 / 64 of a byte per point, 6.25% of one column.
-    expect(bytes.indexCapacityBytes!).toBeLessThan(options.capacity * 8 * 0.07);
+    // Default blocks of 64: about one and a third bytes per point.
+    expect(bytes.indexCapacityBytes!).toBeGreaterThan(options.capacity * 1.3);
+    expect(bytes.indexCapacityBytes!).toBeLessThan(options.capacity * 1.35);
     expect(bytes.totalAccountedCapacityBytes).toBe(
       bytes.sourceCapacityBytes +
         bytes.scratchCapacityBytes +
@@ -791,66 +914,6 @@ describe("indexed session behind the worker pair", () => {
     expect(view.value).toMatchObject({ backend: "js", reason: "index", visiblePoints: 100 });
     expect(Array.from(view.value.x)).toEqual([0, 49, 50, 99]);
     expect(Array.from(view.value.y)).toEqual([0, 490, 500, 990]);
-    await client.dispose();
-  });
-
-  test("the client creates an indexed session in a host that starts without one", async () => {
-    const worker = new LinkedWorker();
-    installTimeSeriesWorkerHost(worker.host);
-    const client = new TimeSeriesWorkerClient(worker);
-    await expect(client.state()).rejects.toMatchObject({
-      code: "operation-error",
-      message: expect.stringMatching(/no session/),
-    });
-
-    const created = await client.create({
-      capacity: 100,
-      maxOutputPoints: 8,
-      index: { blockSize: 8 },
-    });
-    expect(created.value).toMatchObject({ capacity: 100, retainedPoints: 0, sourceRevision: 0 });
-    expect(created.value.bufferBytes.indexCapacityBytes).toBeGreaterThan(0);
-    expect(created.value.bufferBytes.scratchCapacityBytes).toBe(0);
-
-    const input = series(100);
-    await client.load(input.x, input.y);
-    const view = await client.view({ xMin: 0, xMax: 99, widthCssPixels: 8 });
-    expect(view.value.reason).toBe("index");
-    expect(view.generation).toBe(3);
-    await client.dispose();
-  });
-
-  test("create replaces the session and rejected options keep the previous one", async () => {
-    const worker = new LinkedWorker();
-    installTimeSeriesWorkerHost(
-      worker.host,
-      new TimeSeriesSession({ capacity: 100, maxOutputPoints: 8 }),
-    );
-    const client = new TimeSeriesWorkerClient(worker);
-    const input = series(100);
-    await client.load(input.x, input.y);
-
-    const invalid = [
-      { capacity: 100, maxOutputPoints: 8, index: { blockSize: 0 } },
-      { capacity: 100, maxOutputPoints: 8, index: "yes" as never },
-      { capacity: 0, maxOutputPoints: 8, index: true },
-    ];
-    for (const options of invalid) {
-      const failure = await client.create(options).catch((error: unknown) => error);
-      expect(failure).toBeInstanceOf(TimeSeriesWorkerError);
-      expect(failure).toMatchObject({ code: "operation-error" });
-    }
-    await expect(client.create(null as never)).rejects.toThrow(TypeError);
-    expect((await client.state()).value).toMatchObject({ retainedPoints: 100, sourceRevision: 1 });
-    const before = await client.view({ xMin: 0, xMax: 99, widthCssPixels: 8 }, { backend: "js" });
-    expect(before.value.reason).toBe("explicit-js");
-
-    const created = await client.create({ capacity: 50, maxOutputPoints: 8, index: true });
-    expect(created.value).toMatchObject({ capacity: 50, retainedPoints: 0 });
-    await client.load(input.x, input.y);
-    const after = await client.view({ xMin: 0, xMax: 99, widthCssPixels: 8 }, { backend: "js" });
-    expect(after.value).toMatchObject({ reason: "index", visiblePoints: 50 });
-    expect(after.generation).toBeGreaterThan(before.generation);
     await client.dispose();
   });
 });

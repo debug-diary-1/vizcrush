@@ -116,19 +116,19 @@ recordings, a seismometer channel, market ticks and a cluster-load trace; 7 to
 not in this repository, so those rows cannot be reproduced from it; the
 conformance script and the test suites are the committed checks.
 
-| #   | Result                                                                                                                                                       | Verdict                |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------- |
-| 1   | 0 differing pixels on 6,670 aligned and 4,215 raw viewports of the held-out recordings; 0 on 10,206 viewports of the hard cases                              | met                    |
-| 2   | 0 violations of either direction on 2,530 approximate viewports; 8% of lit pixels differ on ECG and seismic, 14% on ticks, 0.3% on the cluster trace         | met as restated        |
-| 3   | See below: not settled                                                                                                                                       | not met                |
-| 4   | Identical on 1,805 held-out and 2,888 hard-case viewports, including after ring appends                                                                      | met                    |
-| 5   | 325 ms at the median of five opens (worst 346 ms), `results/seismic-1b.json`                                                                                 | met                    |
-| 6   | No missed frame in 792; frame work 5 ms at p95, 10 ms at worst. The interval itself sits on the 60 Hz clock (16.7 to 16.8 ms), so it cannot be under 16.7 ms | met on frame work      |
-| 7   | 49 KB in 1 request (uniform); 164 KB in 2 requests (ticks); opening a file is one more request of 64 KiB                                                     | met                    |
-| 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.08 MB for ticks                                                                                     | met for 4-byte uniform |
-| 9   | 20.83% for uniform files; 28.1% for ticks; 7.2% for the cluster trace                                                                                        | met for uniform        |
-| 10  | 111 to 154 million samples per second for uniform files with other work running; 20 million for ticks, 30 million for the cluster trace                      | met for uniform        |
-| 11  | 42 of 42 referee files and 21 of 21 conformance cases byte-identical                                                                                         | met                    |
+| #   | Result                                                                                                                                                          | Verdict                |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| 1   | 0 differing pixels on 6,670 aligned and 4,215 raw viewports of the held-out recordings; 0 on 10,206 viewports of the hard cases                                 | met                    |
+| 2   | 0 violations of either direction on 2,530 approximate viewports; 8% of lit pixels differ on ECG and seismic, 14% on ticks, 0.3% on the cluster trace            | met as restated        |
+| 3   | 90× at 10 million visible points and 99× at 20 million in Node; 94× and 86× in Chromium; 58× and 65× on irregular `x` with repeats                              | not met                |
+| 4   | Identical on 1,805 held-out and 2,888 hard-case viewports, including after ring appends                                                                         | met                    |
+| 5   | 291 ms at the median of five opens (worst 317 ms), `results/seismic-1b.json`                                                                                    | met                    |
+| 6   | No missed frame in 777; frame work 2.9 ms at p95, 6.4 ms at worst. The interval itself sits on the 60 Hz clock (16.7 to 16.8 ms), so it cannot be under 16.7 ms | met on frame work      |
+| 7   | 49 KB in 1 request (uniform); 164 KB in 2 requests (ticks); opening a file is one more request of 64 KiB                                                        | met                    |
+| 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.08 MB for ticks                                                                                        | met for 4-byte uniform |
+| 9   | 20.83% for uniform files; 28.1% for ticks; 7.2% for the cluster trace                                                                                           | met for uniform        |
+| 10  | 111 to 154 million samples per second for uniform files with other work running; 20 million for ticks, 30 million for the cluster trace                         | met for uniform        |
+| 11  | 42 of 42 referee files and 21 of 21 conformance cases byte-identical                                                                                            | met                    |
 
 The billion-sample file is 116 days of one seismometer channel at 100 Hz
 (`benchmarks/pyramid/datasets/`), 4.83 GB, built in 6.5 s with a peak of 10 MB
@@ -140,9 +140,25 @@ section 3.3 of the format; such a viewport holds up to 370,000 points (5.9 MB).
 A ladder that goes finer where points are dense would remove this and is not in
 version 1.
 
-Row 3 as first measured: the index answers a 2,000-column viewport over 10 to
-20 million points in 0.9 to 5 ms against 110 to 180 ms without it, which is 35×
-to 156× depending on the run. The answer is correct; the spread is not yet
-understood.
+Row 3 (`results/session-node.json`, `session-node-irregular.json`,
+`session-browser.json`; 20 million generated points, 2,000 pixels, each call on
+a viewport not asked for before): the index answers in 1.2 ms at 10 million
+visible points and 1.5 ms at 20 million, against 107 ms and 150 ms without it.
+Asked for the same viewport again it takes 0.85 ms (176×). On irregular `x` with
+many repeats it takes 1.9 to 2.3 ms. A fresh column costs about five cache and
+page misses (`x` and `y` at the edge, the index record, `x` at the minimum and
+the maximum), which puts the floor near 1 ms on this machine; going lower needs
+`x` and `y` stored together, a change to the published class. The first
+measurement of this row swung from 35× to 156× because two stray test processes
+were using half the machine; every timing here was retaken after they were
+stopped. The index costs 1.3 bytes per point and makes an append of 10,000
+points take 0.16 ms instead of 0.07 ms.
+
+The file against a scan (`results/file-vs-lttb.json`): opening the
+billion-sample file from disk and answering one exact 2,000-column viewport
+takes 1.6 ms at the median whatever the span, reading 115 KB. An LTTB scan of
+the same samples already in memory takes 36 ms at 8 million points (22×) and
+404 ms at 98 million (255×); it was not run at 1 billion. So the file passes
+100× from about 40 million visible points, not from 10 million.
 
 Not measured: Firefox and WebKit, and any real network.

@@ -1,0 +1,109 @@
+{
+  "benchmark": "session-index",
+  "data": "generated random walk, x = 0..points-1",
+  "points": 20000000,
+  "widthCssPixels": 2000,
+  "pointsPerPixel": 4,
+  "maxOutputPoints": 8000,
+  "compileRuns": 40,
+  "warmUps": 5,
+  "samples": 30,
+  "statistic": "median and 95th percentile of single calls, each on a viewport not asked for before; speedup is the ratio of medians",
+  "node": "v24.24.0",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.80GHz",
+  "loadAverage1m": {
+    "atStart": 0.9,
+    "atEnd": 1
+  },
+  "views": [
+    {
+      "visiblePoints": 10000,
+      "windows": "fresh seeded windows",
+      "indexMedianMs": 0.24416599999995015,
+      "indexP95Ms": 0.36555200000020704,
+      "indexMinMs": 0.1489770000007411,
+      "indexMaxMs": 0.5615859999998065,
+      "baselineMedianMs": 63.55563699999993,
+      "baselineP95Ms": 65.14252599999963,
+      "speedup": 260.2968349402165,
+      "indexOutputPoints": 5737,
+      "baselineOutputPoints": 8000,
+      "indexReason": "index",
+      "baselineReason": "explicit-js"
+    },
+    {
+      "visiblePoints": 100000,
+      "windows": "fresh seeded windows",
+      "indexMedianMs": 0.7120294999995167,
+      "indexP95Ms": 0.7991110000002664,
+      "indexMinMs": 0.6633099999999104,
+      "indexMaxMs": 0.8063059999994948,
+      "baselineMedianMs": 63.96071249999977,
+      "baselineP95Ms": 65.48596499999985,
+      "speedup": 89.82873953964433,
+      "indexOutputPoints": 7371,
+      "baselineOutputPoints": 8000,
+      "indexReason": "index",
+      "baselineReason": "explicit-js"
+    },
+    {
+      "visiblePoints": 1000000,
+      "windows": "fresh seeded windows",
+      "indexMedianMs": 1.438256999999794,
+      "indexP95Ms": 1.6785649999983434,
+      "indexMinMs": 1.235979999999472,
+      "indexMaxMs": 1.7555310000007012,
+      "baselineMedianMs": 68.3789784999999,
+      "baselineP95Ms": 69.6340909999999,
+      "speedup": 47.542948513380914,
+      "indexOutputPoints": 7795,
+      "baselineOutputPoints": 8000,
+      "indexReason": "index",
+      "baselineReason": "explicit-js"
+    },
+    {
+      "visiblePoints": 10000000,
+      "windows": "fresh seeded windows",
+      "indexMedianMs": 1.1881720000001224,
+      "indexP95Ms": 1.4762860000009823,
+      "indexMinMs": 1.09950199999912,
+      "indexMaxMs": 1.7288180000014108,
+      "baselineMedianMs": 107.40370649999932,
+      "baselineP95Ms": 122.63118000000031,
+      "speedup": 90.39407299615566,
+      "indexOutputPoints": 7922,
+      "baselineOutputPoints": 8000,
+      "indexReason": "index",
+      "baselineReason": "explicit-js"
+    },
+    {
+      "visiblePoints": 20000000,
+      "windows": "one window, caches flushed before each call",
+      "indexMedianMs": 1.5098400000006222,
+      "indexP95Ms": 1.9370400000007066,
+      "indexMinMs": 1.4296500000000378,
+      "indexMaxMs": 2.4074149999996735,
+      "indexRepeatedMedianMs": 0.8525790000003326,
+      "indexRepeatedP95Ms": 1.0062960000013845,
+      "baselineMedianMs": 150.06621599999926,
+      "baselineP95Ms": 161.08156800000143,
+      "speedup": 99.39213161655368,
+      "indexOutputPoints": 7949,
+      "baselineOutputPoints": 8000,
+      "indexReason": "index",
+      "baselineReason": "explicit-js"
+    }
+  ],
+  "append": {
+    "points": 10000,
+    "indexMs": 0.16899850000118022,
+    "baselineMs": 0.06990500000028987
+  },
+  "memory": {
+    "indexCapacityBytes": 26501080,
+    "indexBytesPerPoint": 1.325054,
+    "indexedTotalAccountedCapacityBytes": 346789080,
+    "baselineTotalAccountedCapacityBytes": 640288000
+  },
+  "checksum": 0
+}

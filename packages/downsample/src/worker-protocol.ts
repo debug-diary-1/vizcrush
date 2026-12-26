@@ -1,12 +1,7 @@
 import type { KernelCallOptions } from "@vizcrush/core";
-import type {
-  TimeSeriesSession,
-  TimeSeriesSessionOptions,
-  TimeSeriesSessionState,
-  ViewportResult,
-} from "./session.js";
+import type { TimeSeriesSession, TimeSeriesSessionState, ViewportResult } from "./session.js";
 
-export type WorkerOperation = "state" | "load" | "append" | "view" | "dispose" | "create";
+export type WorkerOperation = "state" | "load" | "append" | "view" | "dispose";
 
 export interface WorkerRequest {
   type: "vizcrush:request";
@@ -16,8 +11,6 @@ export interface WorkerRequest {
   y?: Float64Array;
   request?: Parameters<TimeSeriesSession["view"]>[0];
   options?: KernelCallOptions;
-  /** Options for the session a `create` operation builds, including `index`. */
-  sessionOptions?: TimeSeriesSessionOptions;
 }
 
 export interface WorkerSuccessResponse {
@@ -51,7 +44,7 @@ export function isWorkerRequest(value: unknown): value is WorkerRequest {
   return (
     request.type === "vizcrush:request" &&
     Number.isSafeInteger(request.requestId) &&
-    ["state", "load", "append", "view", "dispose", "create"].includes(request.operation ?? "")
+    ["state", "load", "append", "view", "dispose"].includes(request.operation ?? "")
   );
 }
 

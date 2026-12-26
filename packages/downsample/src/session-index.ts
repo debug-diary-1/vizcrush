@@ -3,23 +3,31 @@
  * `TimeSeriesSession`; not part of the package's public surface.
  *
  * Level 0 has one node for every block of `blockSize` consecutive slots, a
- * power of two, and every level above has one node for `FANOUT` nodes of the
- * level below, up to a single root. A node keeps the minimum and the maximum
- * y of its slots and the first slot that attains each. It always describes
- * what its slots hold right now, whether or not the ring still retains them,
- * so a query may take a node's word only when the whole node lies inside the
- * queried slot range. Elsewhere it reads the raw values, unless the block
- * they sit in already rules them out.
+ * power of two, and every level above has one node for each group of `FANOUT`
+ * nodes of the level below, up to a single root. A node keeps the minimum and
+ * the maximum y of its slots and the first slot that attains each. It also
+ * keeps the same four facts about the nodes before it in its group taken
+ * together, and about the nodes after it.
  *
- * A node's minimum and maximum sit next to each other, so reading both costs
- * one cache line.
+ * A range of slots is then read from its two ends inward. The nodes strictly
+ * between the block that holds the range's first slot and the block that
+ * holds its last are the ones after the first in its group, the ones before
+ * the last in its group, and whatever lies between their two parents, which
+ * is the same question one level up. Each level costs two records, and the
+ * record at a column's right edge is the one the next column starts from.
+ *
+ * A node always describes what its slots hold right now, whether or not the
+ * ring still retains them, so a query takes a node's word only when the whole
+ * node lies inside the queried slot range. For the two blocks at the ends it
+ * reads the raw values, unless the block's own extremes rule them out or its
+ * first extreme slot is inside the range and settles it.
  */
 
 /** Slots per level-0 block when the caller does not choose. */
 export const DEFAULT_INDEX_BLOCK_SIZE = 64;
 
-/** Children per node above level 0, as a power of two. */
-const FANOUT_SHIFT = 2;
+/** Nodes per group, as a power of two. */
+const FANOUT_SHIFT = 4;
 const FANOUT = 1 << FANOUT_SHIFT;
 
 /** Node numbers are handled as 32-bit integers. */
@@ -84,6 +92,11 @@ function firstMaximumFromEnd(y: Float64Array, from: number, to: number): number 
   return best;
 }
 
+/** Numbers per record: minimum and maximum of the node, of what is before it and of what is after it. */
+const RECORD = 6;
+const BEFORE = 2;
+const AFTER = 4;
+
 export class RingMinMaxIndex {
   readonly #capacity: number;
   readonly #blockSize: number;
@@ -91,15 +104,22 @@ export class RingMinMaxIndex {
   readonly #blocksPerSlot: number;
   /** Number of nodes on each level; level 0 is the block level. */
   readonly #levelCount: number[] = [];
-  /** Number of nodes on all levels below each level. */
-  readonly #levelOffset: number[] = [];
-  /** Node `n`, counted across levels, has its minimum at `2n` and maximum at `2n + 1`. */
-  readonly #extremes: Float64Array;
-  /** Node `n` has the first slot of its minimum at `2n` and of its maximum at `2n + 1`. */
+  /**
+   * Record number of node 0 on each level. A level's records run from node -1,
+   * which stands for "before the first node", to node `count`, which stands
+   * for "after the last"; neither covers any slot.
+   */
+  readonly #levelBase: Int32Array;
+  /**
+   * Record `r` holds six values from `6r` on: the minimum and the maximum y of
+   * its node, then of the nodes before it in its group, then of the nodes
+   * after it in its group.
+   */
+  readonly #values: Float64Array;
+  /** The first slot that attains each of the six values, at the same place. */
   readonly #slots: SlotArray;
-  /** Per level: the nodes a running `scan` still has to read on its way down. */
-  readonly #rightLow: Int32Array;
-  readonly #rightHigh: Int32Array;
+  /** x of the first slot of each block: a copy small enough to stay in the processor's cache. */
+  readonly #firstX: Float64Array;
 
   /** Smallest y seen since `begin()`. */
   minValue = Infinity;
@@ -118,19 +138,28 @@ export class RingMinMaxIndex {
     if (count > MAX_BLOCKS) {
       throw new RangeError(`index.blockSize must be at least ${Math.ceil(capacity / MAX_BLOCKS)}`);
     }
-    let total = 0;
+    this.#firstX = new Float64Array(count);
+    const bases: number[] = [];
+    let records = 0;
     for (;;) {
       this.#levelCount.push(count);
-      this.#levelOffset.push(total);
-      total += count;
+      bases.push(records + 1);
+      records += count + 2;
       if (count === 1) break;
       count = Math.ceil(count / FANOUT);
     }
-    this.#extremes = new Float64Array(total * 2);
+    this.#levelBase = Int32Array.from(bases);
+    this.#values = new Float64Array(records * RECORD);
     this.#slots =
-      capacity <= 0x1_0000_0000 ? new Uint32Array(total * 2) : new Float64Array(total * 2);
-    this.#rightLow = new Int32Array(this.#levelCount.length);
-    this.#rightHigh = new Int32Array(this.#levelCount.length);
+      capacity <= 0x1_0000_0000
+        ? new Uint32Array(records * RECORD)
+        : new Float64Array(records * RECORD);
+    // Until its slots are written, and for good where it covers none, a record
+    // holds the extremes of nothing: they lose every comparison.
+    for (let at = 0; at < this.#values.length; at += 2) {
+      this.#values[at] = Infinity;
+      this.#values[at + 1] = -Infinity;
+    }
   }
 
   /** Slots per level-0 block. */
@@ -138,28 +167,36 @@ export class RingMinMaxIndex {
     return this.#blockSize;
   }
 
+  /** `firstX[b]` is the x in slot `b * blockSize`. */
+  get firstX(): Float64Array {
+    return this.#firstX;
+  }
+
   /** Bytes held by the index. */
   get byteLength(): number {
     return (
-      this.#extremes.byteLength +
+      this.#values.byteLength +
       this.#slots.byteLength +
-      this.#rightLow.byteLength +
-      this.#rightHigh.byteLength
+      this.#firstX.byteLength +
+      this.#levelBase.byteLength
     );
   }
 
   /**
-   * Bring the index up to date after slots `[from, to)` of `y` were written.
-   * Costs the written slots, rounded out to whole blocks, plus one short path
-   * to the root.
+   * Bring the index up to date after slots `[from, to)` of `x` and `y` were
+   * written. Costs the written slots, rounded out to whole blocks, plus one
+   * short path to the root.
    */
-  update(y: Float64Array, from: number, to: number): void {
+  update(x: Float64Array, y: Float64Array, from: number, to: number): void {
     if (from >= to) return;
     const blockSize = this.#blockSize;
-    const extremes = this.#extremes;
+    const values = this.#values;
     const slots = this.#slots;
+    const firstX = this.#firstX;
+    const bases = this.#levelBase;
     let low = Math.floor(from * this.#blocksPerSlot) | 0;
     let high = Math.floor((to - 1) * this.#blocksPerSlot) | 0;
+    const base = bases[0];
     for (let block = low; block <= high; block += 1) {
       const start = block * blockSize;
       const end = Math.min(start + blockSize, this.#capacity);
@@ -178,40 +215,72 @@ export class RingMinMaxIndex {
           maxSlot = slot;
         }
       }
-      extremes[block * 2] = minValue;
-      extremes[block * 2 + 1] = maxValue;
-      slots[block * 2] = minSlot;
-      slots[block * 2 + 1] = maxSlot;
+      const own = (base + block) * RECORD;
+      values[own] = minValue;
+      values[own + 1] = maxValue;
+      slots[own] = minSlot;
+      slots[own + 1] = maxSlot;
+      firstX[block] = x[start];
     }
-    for (let level = 1; level < this.#levelCount.length; level += 1) {
-      const childOffset = this.#levelOffset[level - 1];
-      const childCount = this.#levelCount[level - 1];
-      const offset = this.#levelOffset[level];
+    for (let level = 0; level < bases.length - 1; level += 1) {
+      const count = this.#levelCount[level];
+      const childBase = bases[level];
+      const parentBase = bases[level + 1];
       low >>= FANOUT_SHIFT;
       high >>= FANOUT_SHIFT;
-      for (let node = low; node <= high; node += 1) {
-        const start = node * FANOUT;
-        const end = Math.min(start + FANOUT, childCount);
-        let minChild = start;
-        let maxChild = start;
-        let minValue = extremes[(childOffset + start) * 2];
-        let maxValue = extremes[(childOffset + start) * 2 + 1];
-        for (let child = start + 1; child < end; child += 1) {
-          const childMin = extremes[(childOffset + child) * 2];
-          const childMax = extremes[(childOffset + child) * 2 + 1];
-          if (childMin < minValue) {
-            minValue = childMin;
-            minChild = child;
+      for (let group = low; group <= high; group += 1) {
+        const first = (childBase + group * FANOUT) * RECORD;
+        const end = (childBase + Math.min((group + 1) * FANOUT, count)) * RECORD;
+        // Forward: what lies before each node, and the group as a whole. An
+        // equal value never replaces an earlier one.
+        let minValue = Infinity;
+        let maxValue = -Infinity;
+        let minSlot = 0;
+        let maxSlot = 0;
+        for (let own = first; own < end; own += RECORD) {
+          values[own + BEFORE] = minValue;
+          values[own + BEFORE + 1] = maxValue;
+          slots[own + BEFORE] = minSlot;
+          slots[own + BEFORE + 1] = maxSlot;
+          if (values[own] < minValue) {
+            minValue = values[own];
+            minSlot = slots[own];
           }
-          if (childMax > maxValue) {
-            maxValue = childMax;
-            maxChild = child;
+          if (values[own + 1] > maxValue) {
+            maxValue = values[own + 1];
+            maxSlot = slots[own + 1];
           }
         }
-        extremes[(offset + node) * 2] = minValue;
-        extremes[(offset + node) * 2 + 1] = maxValue;
-        slots[(offset + node) * 2] = slots[(childOffset + minChild) * 2];
-        slots[(offset + node) * 2 + 1] = slots[(childOffset + maxChild) * 2 + 1];
+        // The record after the level's last node, when it shares this group.
+        if (end < first + FANOUT * RECORD) {
+          values[end + BEFORE] = minValue;
+          values[end + BEFORE + 1] = maxValue;
+          slots[end + BEFORE] = minSlot;
+          slots[end + BEFORE + 1] = maxSlot;
+        }
+        const parent = (parentBase + group) * RECORD;
+        values[parent] = minValue;
+        values[parent + 1] = maxValue;
+        slots[parent] = minSlot;
+        slots[parent + 1] = maxSlot;
+        // Backward: what lies after each node. Here an equal value does
+        // replace the one held, which comes later.
+        minValue = Infinity;
+        maxValue = -Infinity;
+        for (let own = end - RECORD; own >= first; own -= RECORD) {
+          values[own + AFTER] = minValue;
+          values[own + AFTER + 1] = maxValue;
+          slots[own + AFTER] = minSlot;
+          slots[own + AFTER + 1] = maxSlot;
+          if (values[own] <= minValue) {
+            minValue = values[own];
+            minSlot = slots[own];
+          }
+          if (values[own + 1] >= maxValue) {
+            maxValue = values[own + 1];
+            maxSlot = slots[own + 1];
+          }
+        }
       }
     }
   }
@@ -225,6 +294,17 @@ export class RingMinMaxIndex {
   }
 
   /**
+   * Read the record of the block that holds `slot` and return something that
+   * depends on it. A caller that is about to scan many ranges calls this for
+   * the ends of each one first: the reads do not wait on one another, so the
+   * memory they need arrives together instead of one piece per range.
+   */
+  touch(slot: number): number {
+    const own = (this.#levelBase[0] + (Math.floor(slot * this.#blocksPerSlot) | 0)) * RECORD;
+    return this.#values[own] + this.#values[own + RECORD - 1];
+  }
+
+  /**
    * Fold slots `[from, to)` of `y` into the running minimum and maximum. Call
    * once per contiguous slot range, in the order the ranges should be read; an
    * equal value never replaces an earlier slot, so each extreme ends on the
@@ -232,14 +312,13 @@ export class RingMinMaxIndex {
    */
   scan(y: Float64Array, from: number, to: number): void {
     const blockSize = this.#blockSize;
-    const counts = this.#levelCount;
-    const blocks = counts[0];
     const firstBlock = Math.ceil(from * this.#blocksPerSlot) | 0;
     // The last block may be short; it is whole when the range reaches the end.
-    const endBlock = to === this.#capacity ? blocks : Math.floor(to * this.#blocksPerSlot) | 0;
+    const endBlock =
+      to === this.#capacity ? this.#levelCount[0] : Math.floor(to * this.#blocksPerSlot) | 0;
 
-    if (firstBlock >= endBlock) {
-      // No whole block inside the range: read it all.
+    if (firstBlock > endBlock) {
+      // The range is inside one block: read it.
       let minValue = this.minValue;
       let minSlot = this.minSlot;
       let maxValue = this.maxValue;
@@ -262,73 +341,83 @@ export class RingMinMaxIndex {
       return;
     }
 
-    // Whole blocks [firstBlock, endBlock), from the fewest nodes that cover
-    // them. Going up, each level contributes the nodes to the left of the
-    // part its parents cover; the nodes to the right are noted and read on the
-    // way back down. Every node is then met in slot order, so a plain
-    // comparison keeps the first one that attains an extreme.
-    const extremes = this.#extremes;
-    const offsets = this.#levelOffset;
-    const rightLow = this.#rightLow;
-    const rightHigh = this.#rightHigh;
-    const top = counts.length - 1;
+    const values = this.#values;
+    const slots = this.#slots;
+    const bases = this.#levelBase;
+    const base = bases[0];
+
+    // Whole blocks [firstBlock, endBlock). `left` and `right` are the nodes
+    // just outside them. While the two sit in different groups, the nodes
+    // after `left` in its group and the nodes before `right` in its group are
+    // inside, and the rest is between their parents. In slot order that reads:
+    // what is after `left` level by level going up, the nodes between the
+    // last pair, then what is before `right` level by level going down. The
+    // right side is met going up instead, so there an equal value replaces
+    // the one already held, which comes later in slot order.
+    //
+    // Each `At` is where the winning value sits, and its slot at the same
+    // place in `slots`.
     let nodeMin = Infinity;
     let nodeMinAt = 0;
     let nodeMax = -Infinity;
-    let nodeMaxAt = 0;
-    let level = 0;
-    let low = firstBlock | 0;
-    let high = endBlock | 0;
-    for (;;) {
-      let leftEnd = high;
-      let rightStart = high;
-      if (level < top) {
-        leftEnd = (low + FANOUT - 1) & -FANOUT;
-        if (leftEnd > high) leftEnd = high;
-        if (high !== counts[level]) {
-          rightStart = high & -FANOUT;
-          if (rightStart < leftEnd) rightStart = leftEnd;
+    let nodeMaxAt = 1;
+    if (firstBlock < endBlock) {
+      const top = bases.length - 1;
+      let rightMin = Infinity;
+      let rightMinAt = 0;
+      let rightMax = -Infinity;
+      let rightMaxAt = 1;
+      let left = firstBlock - 1;
+      let right = endBlock;
+      let level = 0;
+      let levelBase = base;
+      while (level < top && left >> FANOUT_SHIFT !== right >> FANOUT_SHIFT) {
+        const after = (levelBase + left) * RECORD + AFTER;
+        const before = (levelBase + right) * RECORD + BEFORE;
+        if (values[after] < nodeMin) {
+          nodeMin = values[after];
+          nodeMinAt = after;
+        }
+        if (values[after + 1] > nodeMax) {
+          nodeMax = values[after + 1];
+          nodeMaxAt = after + 1;
+        }
+        if (values[before] <= rightMin) {
+          rightMin = values[before];
+          rightMinAt = before;
+        }
+        if (values[before + 1] >= rightMax) {
+          rightMax = values[before + 1];
+          rightMaxAt = before + 1;
+        }
+        left >>= FANOUT_SHIFT;
+        right >>= FANOUT_SHIFT;
+        level += 1;
+        levelBase = bases[level];
+      }
+      const end = (levelBase + right) * RECORD;
+      for (let own = (levelBase + left + 1) * RECORD; own < end; own += RECORD) {
+        if (values[own] < nodeMin) {
+          nodeMin = values[own];
+          nodeMinAt = own;
+        }
+        if (values[own + 1] > nodeMax) {
+          nodeMax = values[own + 1];
+          nodeMaxAt = own + 1;
         }
       }
-      const base = offsets[level] * 2;
-      for (let node = low; node < leftEnd; node += 1) {
-        const least = extremes[base + node * 2];
-        const greatest = extremes[base + node * 2 + 1];
-        if (least < nodeMin) {
-          nodeMin = least;
-          nodeMinAt = base + node * 2;
-        }
-        if (greatest > nodeMax) {
-          nodeMax = greatest;
-          nodeMaxAt = base + node * 2 + 1;
-        }
+      if (rightMin < nodeMin) {
+        nodeMin = rightMin;
+        nodeMinAt = rightMinAt;
       }
-      rightLow[level] = rightStart;
-      rightHigh[level] = high;
-      if (leftEnd >= rightStart) break;
-      low = leftEnd >> FANOUT_SHIFT;
-      high = (rightStart + FANOUT - 1) >> FANOUT_SHIFT;
-      level += 1;
-    }
-    for (; level >= 0; level -= 1) {
-      const base = offsets[level] * 2;
-      const end = rightHigh[level];
-      for (let node = rightLow[level]; node < end; node += 1) {
-        const least = extremes[base + node * 2];
-        const greatest = extremes[base + node * 2 + 1];
-        if (least < nodeMin) {
-          nodeMin = least;
-          nodeMinAt = base + node * 2;
-        }
-        if (greatest > nodeMax) {
-          nodeMax = greatest;
-          nodeMaxAt = base + node * 2 + 1;
-        }
+      if (rightMax > nodeMax) {
+        nodeMax = rightMax;
+        nodeMaxAt = rightMaxAt;
       }
     }
 
-    // This range's own extremes. A slot of -1 stands for "the slot the node
-    // found above names", which is only looked up if it survives to the end.
+    // This range's own extremes. A slot of -1 stands for "the slot of the node
+    // found above", which is only looked up if it survives to the end.
     let minValue = nodeMin;
     let minSlot = -1;
     let maxValue = nodeMax;
@@ -336,21 +425,33 @@ export class RingMinMaxIndex {
 
     // Slots before the first whole block come earlier, so they win ties. Their
     // block's own extremes bound them: most of the time that is enough to know
-    // they cannot win, and the raw values stay unread.
+    // they cannot win. When the block's first extreme slot is one of them, it
+    // is theirs too. Only otherwise are the raw values read.
     const headEnd = firstBlock * blockSize;
     if (from < headEnd) {
-      if (extremes[firstBlock * 2 - 2] <= nodeMin) {
-        const slot = firstMinimum(y, from, headEnd);
-        if (y[slot] <= nodeMin) {
-          minValue = y[slot];
-          minSlot = slot;
+      const own = (base + firstBlock - 1) * RECORD;
+      if (values[own] <= nodeMin) {
+        if (slots[own] >= from) {
+          minValue = values[own];
+          minSlot = slots[own];
+        } else {
+          const slot = firstMinimum(y, from, headEnd);
+          if (y[slot] <= nodeMin) {
+            minValue = y[slot];
+            minSlot = slot;
+          }
         }
       }
-      if (extremes[firstBlock * 2 - 1] >= nodeMax) {
-        const slot = firstMaximum(y, from, headEnd);
-        if (y[slot] >= nodeMax) {
-          maxValue = y[slot];
-          maxSlot = slot;
+      if (values[own + 1] >= nodeMax) {
+        if (slots[own + 1] >= from) {
+          maxValue = values[own + 1];
+          maxSlot = slots[own + 1];
+        } else {
+          const slot = firstMaximum(y, from, headEnd);
+          if (y[slot] >= nodeMax) {
+            maxValue = y[slot];
+            maxSlot = slot;
+          }
         }
       }
     }
@@ -359,29 +460,40 @@ export class RingMinMaxIndex {
     // better to win.
     const tailStart = endBlock * blockSize;
     if (tailStart < to) {
-      if (extremes[endBlock * 2] < minValue) {
-        const slot = firstMinimumFromEnd(y, tailStart, to);
-        if (y[slot] < minValue) {
-          minValue = y[slot];
-          minSlot = slot;
+      const own = (base + endBlock) * RECORD;
+      if (values[own] < minValue) {
+        if (slots[own] < to) {
+          minValue = values[own];
+          minSlot = slots[own];
+        } else {
+          const slot = firstMinimumFromEnd(y, tailStart, to);
+          if (y[slot] < minValue) {
+            minValue = y[slot];
+            minSlot = slot;
+          }
         }
       }
-      if (extremes[endBlock * 2 + 1] > maxValue) {
-        const slot = firstMaximumFromEnd(y, tailStart, to);
-        if (y[slot] > maxValue) {
-          maxValue = y[slot];
-          maxSlot = slot;
+      if (values[own + 1] > maxValue) {
+        if (slots[own + 1] < to) {
+          maxValue = values[own + 1];
+          maxSlot = slots[own + 1];
+        } else {
+          const slot = firstMaximumFromEnd(y, tailStart, to);
+          if (y[slot] > maxValue) {
+            maxValue = y[slot];
+            maxSlot = slot;
+          }
         }
       }
     }
 
     if (minValue < this.minValue) {
       this.minValue = minValue;
-      this.minSlot = minSlot >= 0 ? minSlot : this.#slots[nodeMinAt];
+      this.minSlot = minSlot >= 0 ? minSlot : slots[nodeMinAt];
     }
     if (maxValue > this.maxValue) {
       this.maxValue = maxValue;
-      this.maxSlot = maxSlot >= 0 ? maxSlot : this.#slots[nodeMaxAt];
+      this.maxSlot = maxSlot >= 0 ? maxSlot : slots[nodeMaxAt];
     }
   }
 }

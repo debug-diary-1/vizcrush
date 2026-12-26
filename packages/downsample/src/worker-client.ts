@@ -1,10 +1,5 @@
 import type { KernelCallOptions } from "@vizcrush/core";
-import type {
-  TimeSeriesSessionOptions,
-  TimeSeriesSessionState,
-  ViewportRequest,
-  ViewportResult,
-} from "./session.js";
+import type { TimeSeriesSessionState, ViewportRequest, ViewportResult } from "./session.js";
 import { isWorkerResponse, workerRequest, type WorkerOperation } from "./worker-protocol.js";
 
 export interface TimeSeriesWorkerTransport {
@@ -170,31 +165,6 @@ export class TimeSeriesWorkerClient {
   /** Read session state, returning the identity assigned to this request. */
   state(): Promise<WorkerOperationResult<TimeSeriesSessionState>> {
     return this.#request("state", {});
-  }
-
-  /**
-   * Replace the worker-resident session with a new, empty one built from
-   * `options`, for example `{ capacity, maxOutputPoints, index: true }`. The
-   * worker validates the options exactly as the `TimeSeriesSession`
-   * constructor does and keeps its previous session when they are rejected.
-   */
-  create(
-    options: TimeSeriesSessionOptions,
-  ): Promise<WorkerOperationResult<TimeSeriesSessionState>> {
-    try {
-      this.#assertAvailable();
-      if (options === null || typeof options !== "object") {
-        throw new TypeError("options are required");
-      }
-      return this.#sendRequest<TimeSeriesSessionState>("create", {
-        sessionOptions: { ...options },
-      }).then((result) => {
-        this.#generation += 1;
-        return result;
-      });
-    } catch (error) {
-      return Promise.reject(error);
-    }
   }
 
   /**

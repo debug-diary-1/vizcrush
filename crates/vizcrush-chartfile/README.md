@@ -141,11 +141,11 @@ fn next(s: &mut u32) -> u32 {
 towards +∞). Draws happen in exactly the order written, once per point, for
 `i = 0 … count-1`.
 
-| Kind | Columns | Recipe per point |
-| --- | --- | --- |
-| `uniform-i32` | `P.y` (`i32`) | `a = u()`; `v = round(1000 * sin(i / 50) + 400 * (a - 0.5))`; `spike = next() % 5000 == 0`; `y_i = spike ? 30000 : v` |
-| `uniform-f64` | `P.y` (`f64`) | `w += u() - 0.5` starting from `w = 0`; `y_i = w` (the value after the step) |
-| `explicit-f64` | `P.x`, `P.y` (`f64`) | `a = u()`; `b = u()`; `x += a < 0.02 ? 1000 * b : b` starting from `x = 1.7e12`; `c = u()`; `w += c - 0.5` starting from `w = 0`; the point is `(x, w)` (both after their steps) |
+| Kind               | Columns              | Recipe per point                                                                                                                                                                                                                                                     |
+| ------------------ | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uniform-i32`      | `P.y` (`i32`)        | `a = u()`; `v = round(1000 * sin(i / 50) + 400 * (a - 0.5))`; `spike = next() % 5000 == 0`; `y_i = spike ? 30000 : v`                                                                                                                                                |
+| `uniform-f64`      | `P.y` (`f64`)        | `w += u() - 0.5` starting from `w = 0`; `y_i = w` (the value after the step)                                                                                                                                                                                         |
+| `explicit-f64`     | `P.x`, `P.y` (`f64`) | `a = u()`; `b = u()`; `x += a < 0.02 ? 1000 * b : b` starting from `x = 1.7e12`; `c = u()`; `w += c - 0.5` starting from `w = 0`; the point is `(x, w)` (both after their steps)                                                                                     |
 | `explicit-dup-f64` | `P.x`, `P.y` (`f64`) | `a = u()`; `b = u()`; `if (a >= 0.99) x += 1 + floor(20 * b)` starting from `x = 1.7e12`; `c = u()`; `w += c - 0.5` starting from `w = 0`; the point is `(x, w)`. About 99% of the points repeat the previous `x`, so there are far fewer distinct `x` than `n / 64` |
 
 `sin` is the platform's: two math libraries can differ in the last bit, which

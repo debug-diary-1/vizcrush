@@ -11,16 +11,11 @@ export interface TimeSeriesWorkerHostScope {
   onmessage: ((event: MessageEvent<unknown>) => void) | null;
 }
 
-/**
- * Install the session protocol in a consumer-owned worker entry. Pass the
- * session the worker owns, or omit it and let the client's `create()` build
- * one; `create()` also replaces a session passed here.
- */
+/** Install the session protocol in a consumer-owned worker entry. */
 export function installTimeSeriesWorkerHost(
   scope: TimeSeriesWorkerHostScope,
-  initialSession?: TimeSeriesSession,
+  session: TimeSeriesSession,
 ): () => void {
-  let current = initialSession;
   let busy = false;
   let disposed = false;
 
@@ -36,19 +31,7 @@ export function installTimeSeriesWorkerHost(
     try {
       let value: TimeSeriesSessionState | ViewportResult | undefined;
       let transfer: Transferable[] | undefined;
-      if (operation === "create") {
-        const { sessionOptions } = event.data;
-        if (sessionOptions === null || typeof sessionOptions !== "object") {
-          throw new TypeError("create requires session options");
-        }
-        current = new TimeSeriesSession(sessionOptions);
-      }
-      const session = current;
-      if (operation === "dispose") {
-        disposed = true;
-      } else if (!session) {
-        throw new TypeError("The worker host has no session; create one first");
-      } else if (operation === "create" || operation === "state") {
+      if (operation === "state") {
         value = session.state;
       } else if (operation === "load") {
         if (!(event.data.x instanceof Float64Array) || !(event.data.y instanceof Float64Array)) {
@@ -64,6 +47,8 @@ export function installTimeSeriesWorkerHost(
         if (!event.data.request) throw new TypeError("view requires a viewport request");
         value = await session.view(event.data.request, event.data.options);
         transfer = resultTransferables(value);
+      } else if (operation === "dispose") {
+        disposed = true;
       } else {
         throw new RangeError(`Unknown worker operation: ${operation}`);
       }

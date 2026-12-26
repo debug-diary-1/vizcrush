@@ -138,7 +138,8 @@ The index is off unless you ask for it, and a session without it behaves exactly
 - **When it answers.** `view()` makes the same comparison as before: the selected points (the visible points plus up to two edge neighbours) against the point budget. If they fit, they are all returned, with `reason: "no-kernel"`. If not, the index answers when the budget has room for at least one column, `C = floor((pointBudget - edgeNeighborPoints) / 4) >= 1`. A smaller budget (5 points or fewer with both neighbours) takes the unindexed path, with the `reason` that path reports.
 - **Columns.** The edges are `e_j = xMin + j * ((xMax - xMin) / C)`. Column `j < C - 1` holds the visible points with `e_j <= x < e_(j+1)`. The last column holds every visible point with `x >= e_(C-1)`, which includes the points at `xMax`.
 - **Points.** Each non-empty column contributes its first point, its minimum, its maximum and its last point, in the order they occur and without repeats. Among equal values the earliest point is the minimum or maximum, the same rule as `m4`. The result is the left edge neighbour if there is one, the columns' points, then the right edge neighbour, and never exceeds `pointBudget`.
-- **Metadata.** `backend` is `"js"` and `reason` is `"index"`. `visiblePoints`, `selectedPoints`, `edgeNeighborPoints`, `pointBudget`, `sourceRevision` and `outputBytes` mean what they always mean.
+- **Metadata.** `backend` is `"js"` and `reason` is `"index"`. `visiblePoints`, `selectedPoints`, `edgeNeighborPoints`, `pointBudget`, `sourceRevision` and `outputBytes` mean what they always mean. `"index"` is a new member of the `ViewportDecisionReason` type: a `switch` that is exhaustive over `reason` needs a case for it, though only an indexed session ever returns it.
+- **Spans a double cannot hold.** If `xMax - xMin` overflows to `Infinity` there is no column width, and the viewport takes the unindexed path.
 
 ### Budget four points per pixel
 
@@ -156,7 +157,7 @@ const result = await session.view({
 
 ### What it costs
 
-The index takes half a byte per point of capacity at the default block size of 64: 6.25% of one eight-byte column, 10 MB for 20 million points. `bufferBytes.indexCapacityBytes` reports it and `totalAccountedCapacityBytes` includes it. An indexed session does not reserve the two linearization scratch buffers, so `scratchCapacityBytes` is 0 and the session is smaller than an unindexed one of the same capacity. The scratch pair is reserved the first time a viewport takes the unindexed path, and stays.
+The index takes about one and a third bytes per point of capacity at the default block size of 64: a sixth of one eight-byte column, 26.5 MB for 20 million points. `bufferBytes.indexCapacityBytes` reports it and `totalAccountedCapacityBytes` includes it. An indexed session does not reserve the two linearization scratch buffers, so `scratchCapacityBytes` is 0 and the session is smaller than an unindexed one of the same capacity. The scratch pair is reserved the first time a viewport takes the unindexed path, and stays.
 
 `index: { blockSize }` trades memory for the raw points read at the two ends of a column. The size rounds up to a power of two; halving it doubles the index. Results do not depend on it.
 
@@ -166,23 +167,20 @@ Timings depend on the machine and on what else it is running. `benchmarks/pyrami
 
 ### From the worker client
 
-A worker entry that builds its session with `index: true` needs nothing else. To choose the options from the page instead, install the host without a session and create one through the client:
+The session lives in the worker entry, so that is where the index is switched on. Nothing else changes: the client, the host and the messages between them are the ones described above.
 
 ```ts
 // viewport.worker.ts
-installTimeSeriesWorkerHost(self);
-
-// main.ts
-await client.create({
+const session = new TimeSeriesSession({
   capacity: 20_000_000,
   maxOutputPoints: 16_002,
   pointsPerPixel: 4,
   index: true,
 });
-await client.load(timestamps, values, { transfer: true });
+installTimeSeriesWorkerHost(self, session);
 ```
 
-`create()` replaces any session the host holds with a new, empty one. The worker validates the options as the `TimeSeriesSession` constructor does; rejected options leave the previous session in place.
+`client.view()` then resolves with `reason: "index"` results, and `client.state()` reports `bufferBytes.indexCapacityBytes`.
 
 ## Account for buffers
 

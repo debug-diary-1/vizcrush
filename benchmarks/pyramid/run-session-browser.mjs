@@ -9,8 +9,8 @@
 // so the numbers describe scale, not a recording. Needs about 70 bytes of
 // memory per point in the browser tab.
 //
-// Flags: --points <n> [20000000]  --name <text> [session-browser]
-//        --label <text>  --out <path>
+// Flags: --points <n> [20000000]  --data walk|ticks [walk]  --compile-runs <n> [40]
+//        --name <text> [session-browser]  --label <text>  --out <path>
 
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -20,6 +20,8 @@ import { createStaticServer } from "./serve.mjs";
 
 const flags = parseFlags(process.argv.slice(2), {
   points: 20_000_000,
+  data: "walk",
+  compileRuns: 40,
   name: "session-browser",
   label: "",
   out: "",
@@ -47,7 +49,11 @@ try {
   await page.goto(`${origin}/benchmarks/pyramid/session-browser.html`);
   await page.waitForFunction(() => window.sessionBenchReady === true, null, { timeout: 30_000 });
   if (errors.length > 0) throw new Error(`page error: ${errors[0]}`);
-  const report = await page.evaluate((points) => window.runSessionBench({ points }), flags.points);
+  const report = await page.evaluate((request) => window.runSessionBench(request), {
+    points: flags.points,
+    data: flags.data,
+    compileRuns: flags.compileRuns,
+  });
   const results = {
     name: flags.name,
     label: flags.label || null,
@@ -59,27 +65,47 @@ try {
   writeResults(out, results);
 
   const row = (cells) =>
-    cells.map((cell, i) => String(cell).padStart([14, 13, 16, 9, 10, 13][i])).join("  ");
+    cells.map((cell, i) => String(cell).padStart([14, 12, 10, 13, 12, 8, 10, 13][i])).join("  ");
   console.log(
-    `TimeSeriesSession.view in Chromium ${browser.version()}, ${flags.points.toLocaleString("en-US")} generated points, ` +
-      `${report.widthCssPixels} px wide, median of ${report.samples}` +
+    `TimeSeriesSession.view in Chromium ${browser.version()}, ${flags.points.toLocaleString("en-US")} generated points (${flags.data}), ` +
+      `${report.widthCssPixels} px wide, ${report.samples} fresh viewports per row, ` +
+      `load average ${machine.loadAverage1m} at start and ${results.machine.loadAverage1mAtEnd} at end` +
       (report.crossOriginIsolated ? "" : " (coarse clock: the page is not cross-origin isolated)"),
   );
   console.log(
-    row(["visible points", "index ms", "no index ms", "speedup", "index out", "no index out"]),
+    row([
+      "visible points",
+      "index median",
+      "index p95",
+      "no index med.",
+      "no index p95",
+      "speedup",
+      "index out",
+      "no index out",
+    ]),
   );
   for (const view of report.views) {
     console.log(
       row([
         view.visiblePoints.toLocaleString("en-US"),
-        view.indexMs.toFixed(4),
-        view.baselineMs.toFixed(3),
+        `${view.indexMedianMs.toFixed(3)} ms`,
+        `${view.indexP95Ms.toFixed(3)} ms`,
+        `${view.baselineMedianMs.toFixed(1)} ms`,
+        `${view.baselineP95Ms.toFixed(1)} ms`,
         `${view.speedup.toFixed(0)}x`,
         view.indexOutputPoints,
         view.baselineOutputPoints,
       ]),
     );
   }
+  const all = report.views[report.views.length - 1];
+  console.log(
+    "the last row has one possible window: the indexed session answers it after the caches were flushed" +
+      (all.indexRepeatedMedianMs === undefined
+        ? ""
+        : `; asked again and again without the flush it takes ${all.indexRepeatedMedianMs.toFixed(3)} ms ` +
+          `(p95 ${all.indexRepeatedP95Ms.toFixed(3)} ms)`),
+  );
   console.log(
     `append of ${report.append.points.toLocaleString("en-US")} points: ` +
       `${report.append.indexMs.toFixed(3)} ms with the index, ${report.append.baselineMs.toFixed(3)} ms without`,
