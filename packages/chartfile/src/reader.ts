@@ -546,6 +546,21 @@ export class ChartFile {
       await this.bytes(offset + k0 * h.recordBytes, (edges[width] - k0) * h.recordBytes, io),
       this.ctor,
     );
+    // A writer takes finite samples only, so every record of a sound file has
+    // y.min <= min <= first, last <= max <= y.max. NaN fails every comparison.
+    const { min: yMin, max: yMax } = h.y;
+    for (let r = 0; r < rec.length; r += 4) {
+      const lo = rec[r + 2];
+      const hi = rec[r + 3];
+      if (
+        !(yMin <= lo && lo <= rec[r] && rec[r] <= hi && lo <= rec[r + 1] && rec[r + 1] <= hi) ||
+        !(hi <= yMax)
+      ) {
+        throw new Error(
+          `vzc: corrupt file: levels[${levelIndex}] record ${k0 + r / 4} has first ${rec[r]}, last ${rec[r + 1]}, min ${lo}, max ${hi} (y is ${yMin} to ${yMax})`,
+        );
+      }
+    }
     for (let j = 0; j < width; j++) {
       const a = edges[j];
       const b = edges[j + 1];
@@ -641,14 +656,17 @@ export class ChartFile {
           const at = d.offset - offset;
           const dir = typedView(bytes.subarray(at, at + d.byteLength), Float64Array);
           // xFirst of every 512th record: finite and increasing, or the
-          // binary search over it means nothing.
+          // binary search over it means nothing. Record 0 starts at the
+          // first point, so entry 0 is known without reading a record.
+          let before = this.xMin;
           for (let e = 0; e < dir.length; e++) {
-            if (!Number.isFinite(dir[e]) || (e > 0 && !(dir[e] > dir[e - 1]))) {
+            if (!Number.isFinite(dir[e]) || !(e > 0 ? dir[e] > before : dir[e] === before)) {
               throw new Error(
                 `vzc: corrupt file: levels[${i}] directory entry ${e} is ${dir[e]}` +
-                  (e > 0 ? ` after ${dir[e - 1]}` : ""),
+                  (e > 0 ? ` after ${before}` : `, and the first x is ${before}`),
               );
             }
+            before = dir[e];
           }
           this.dirs[i] = dir;
         }
@@ -704,9 +722,25 @@ export class ChartFile {
     const bytes = await this.bytes(level.offset + from * size, (to - from) * size, io);
     const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const xFirst = (i: number): number => data.getFloat64(i * size, true);
+    // The directory chose this run; the records must agree that it holds the
+    // range: it starts before bucket kLo or at record 0, and ends past bucket
+    // kHi or at the last record.
+    if (
+      to > from &&
+      ((from > 0 && !(index(xFirst(0)) < kLo)) ||
+        (to < level.records && !(index(xFirst(to - from - 1)) > kHi)))
+    ) {
+      throw new Error(
+        `vzc: corrupt file: levels[${levelIndex}] directory does not match records ${from} to ${to - 1}`,
+      );
+    }
     // Every answer rests on these fields: x in order, a start index that is
-    // an integer inside the series and grows from record to record, and the
-    // directory entry that led here naming the record it stands for.
+    // an integer inside the series and grows from record to record, the
+    // directory entry that led here naming the record it stands for, and
+    // y.min <= min <= first, last <= max <= y.max (NaN fails every comparison).
+    const read = READ[this.header.y.dtype];
+    const width = this.ctor.BYTES_PER_ELEMENT;
+    const { min: yMin, max: yMax } = this.header.y;
     let endX = -Infinity;
     let startBefore = -1;
     for (let i = 0; i < to - from; i++) {
@@ -724,6 +758,19 @@ export class ChartFile {
             : (from + i) % stride === 0 && x0 !== dir[(from + i) / stride]
               ? `xFirst ${x0} where the directory says ${dir[(from + i) / stride]}`
               : "";
+      const at = i * size + 24;
+      const first = read(data, at);
+      const last = read(data, at + width);
+      const lo = read(data, at + 2 * width);
+      const hi = read(data, at + 3 * width);
+      if (
+        !bad &&
+        (!(yMin <= lo && lo <= first && first <= hi) || !(lo <= last && last <= hi && hi <= yMax))
+      ) {
+        throw new Error(
+          `vzc: corrupt file: levels[${levelIndex}] record ${from + i} has first ${first}, last ${last}, min ${lo}, max ${hi} (y is ${yMin} to ${yMax})`,
+        );
+      }
       if (bad) {
         throw new Error(`vzc: corrupt file: levels[${levelIndex}] record ${from + i} has ${bad}`);
       }
