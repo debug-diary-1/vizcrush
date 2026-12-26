@@ -45,7 +45,8 @@ The file reader is exact for aligned viewports and for viewports small enough
 to read raw points. Between those it is bounded: no point is lost, a point
 can be drawn one pixel column to the left of its true place, and the edge
 columns can show points from just outside the viewport. The in-memory index is exact for
-every viewport.
+every viewport whose point budget leaves room for at least one column; smaller
+budgets take the existing path.
 
 ## Pass bar
 
@@ -107,4 +108,41 @@ default behaviour of `TimeSeriesSession`.
 
 ## Results
 
-_To be filled from committed runs in `benchmarks/pyramid/results/`._
+Measured on 26 December 2026 on a 4-core x86 cloud machine (Xeon 2.8 GHz,
+15 GB), Node 24.24 and headless Chromium 159. Correctness rows come from the
+referee's held-out set: five real recordings in four families (two ECG
+recordings, a seismometer channel, market ticks and a cluster-load trace; 7 to
+26 million points each) and 37 generated hard cases. Its files and seeds are
+not in this repository, so those rows cannot be reproduced from it; the
+conformance script and the test suites are the committed checks.
+
+| #   | Result                                                                                                                                                       | Verdict                |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------- |
+| 1   | 0 differing pixels on 6,670 aligned and 4,215 raw viewports of the held-out recordings; 0 on 10,206 viewports of the hard cases                              | met                    |
+| 2   | 0 violations of either direction on 2,530 approximate viewports; 8% of lit pixels differ on ECG and seismic, 14% on ticks, 0.3% on the cluster trace         | met as restated        |
+| 3   | See below: not settled                                                                                                                                       | not met                |
+| 4   | Identical on 1,805 held-out and 2,888 hard-case viewports, including after ring appends                                                                      | met                    |
+| 5   | 325 ms at the median of five opens (worst 346 ms), `results/seismic-1b.json`                                                                                 | met                    |
+| 6   | No missed frame in 792; frame work 5 ms at p95, 10 ms at worst. The interval itself sits on the 60 Hz clock (16.7 to 16.8 ms), so it cannot be under 16.7 ms | met on frame work      |
+| 7   | 49 KB in 1 request (uniform); 164 KB in 2 requests (ticks); opening a file is one more request of 64 KiB                                                     | met                    |
+| 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.08 MB for ticks                                                                                     | met for 4-byte uniform |
+| 9   | 20.83% for uniform files; 28.1% for ticks; 7.2% for the cluster trace                                                                                        | met for uniform        |
+| 10  | 111 to 154 million samples per second for uniform files with other work running; 20 million for ticks, 30 million for the cluster trace                      | met for uniform        |
+| 11  | 42 of 42 referee files and 21 of 21 conformance cases byte-identical                                                                                         | met                    |
+
+The billion-sample file is 116 days of one seismometer channel at 100 Hz
+(`benchmarks/pyramid/datasets/`), 4.83 GB, built in 6.5 s with a peak of 10 MB
+of memory. 102,885 of its samples fill gaps in the recording by repeating the
+last value.
+
+On the ticks recording, 3.4% of random viewports are sent to raw by the rule in
+section 3.3 of the format; such a viewport holds up to 370,000 points (5.9 MB).
+A ladder that goes finer where points are dense would remove this and is not in
+version 1.
+
+Row 3 as first measured: the index answers a 2,000-column viewport over 10 to
+20 million points in 0.9 to 5 ms against 110 to 180 ms without it, which is 35×
+to 156× depending on the run. The answer is correct; the spread is not yet
+understood.
+
+Not measured: Firefox and WebKit, and any real network.

@@ -93,7 +93,8 @@ exactly as ECMAScript's `JSON.stringify` writes it:
   and each level is `bucket, records, offset, byteLength, dir` with `dir` as
   `offset, byteLength, stride`.
 - `meta` is omitted when the caller gives none. Its values are strings and its
-  keys are written in the order given. A key that is a canonical array index
+  keys are written in the order given. Keys and values are well-formed Unicode
+  (no unpaired surrogates). A key that is a canonical array index
   (`"0"`, `"12"`) is rejected, because a JavaScript object cannot keep its
   place.
 - Numbers in `Number.prototype.toString` form: the shortest digit string that
@@ -153,11 +154,11 @@ contiguous run of records.
 
 ### 2.3 Level ladder
 
-A writer may store any set of levels. The default ladder, with base `B = 64`:
+A writer may store any set of levels. The default ladder, with base `B = 64`
+(`B` is an even integer from 2 to 2^20, in both modes):
 
 - uniform: bucket sizes `B * 2^j` and `(3B/2) * 2^j` for `j = 0, 1, …`, keeping
-  every size with at least two buckets (`ceil(n / S) >= 2`). `B` is an even
-  integer of at least 2.
+  every size with at least two buckets (`ceil(n / S) >= 2`).
 - explicit: widths `D0 * 2^j` and `1.5 * D0 * 2^j`, keeping every width with at
   least two non-empty buckets. `origin` is `x_0`. With
   `span = x_{n-1} - x_0`, let `c_p` be the number of non-empty buckets of width
