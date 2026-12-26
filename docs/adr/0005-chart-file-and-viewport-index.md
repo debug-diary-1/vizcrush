@@ -114,7 +114,9 @@ referee's held-out set: five real recordings in four families (two ECG
 recordings, a seismometer channel, market ticks and a cluster-load trace; 7 to
 26 million points each) and 37 generated hard cases. Its files and seeds are
 not in this repository, so those rows cannot be reproduced from it; the
-conformance script and the test suites are the committed checks.
+conformance script and the test suites are the committed checks. The referee
+scored the tree twice, before and after the speed pass on the session index and
+the reader hardening, with identical counts.
 
 | #   | Result                                                                                                                                                          | Verdict                |
 | --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
