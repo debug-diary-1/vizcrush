@@ -1,0 +1,15 @@
+{
+  "name": "vizcrush-billion-points-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite"
+  },
+  "dependencies": {
+    "@vizcrush/chartfile": "workspace:*"
+  },
+  "devDependencies": {
+    "vite": "catalog:"
+  }
+}

@@ -756,6 +756,15 @@
           kind: "vizcrush",
         },
         {
+          name: "billion-points",
+          title: "Billion-Point Chart File",
+          desc: "Pan and zoom a static .vzc file of any size, exact at every viewport",
+          category: "Time-Series",
+          algorithms: ["ChartFile", "HTTP range requests", "M4 levels"],
+          complexity: 3,
+          kind: "vizcrush",
+        },
+        {
           name: "deckgl-density-lod",
           title: "deck.gl Density LOD",
           desc: "Bound 1M positions into density cells before deck.gl rendering",

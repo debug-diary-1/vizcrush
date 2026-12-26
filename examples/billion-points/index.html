@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>A billion points from a static file · vizcrush</title>
+  </head>
+  <body>
+    <main>
+      <header class="intro">
+        <p class="eyebrow">vizcrush chart file</p>
+        <h1>Pan and zoom a series that does not fit in memory</h1>
+        <p class="lede">
+          A <code>.vzc</code> file holds the series and a ladder of pre-reduced levels. The page
+          fetches only the bytes behind the pixels on screen, with HTTP range requests against a
+          plain static file. Every viewport you can reach here is drawn exactly: the picture equals
+          the one the raw points would give.
+        </p>
+      </header>
+      <div id="chart" aria-label="Chart file viewer"></div>
+      <section class="notes">
+        <p>
+          <strong>Controls.</strong> Wheel or pinch zooms one ladder step around the pointer, drag
+          pans, double-click shows the whole series. Keyboard: ←/→ pan, +/− zoom, Home whole series,
+          L locks the y scale. Drag the strip under the chart to move the window.
+        </p>
+        <p>
+          <strong>Your own file.</strong> Drop a <code>.vzc</code> on the chart to read it from disk
+          without a server, or add <code>?file=&lt;url&gt;</code> to read one over HTTP. Without
+          either, the page builds a few million points in the browser; that series is generated, not
+          a recording.
+        </p>
+      </section>
+    </main>
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

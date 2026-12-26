@@ -1,0 +1,117 @@
+/** Random access to the bytes of one file. */
+export interface ByteSource {
+  /** Total size of the file in bytes. */
+  size(): Promise<number>;
+  /**
+   * Read `length` bytes starting at `offset`. The range always lies inside the
+   * file. The returned array may be a view; callers must not modify it.
+   */
+  read(offset: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
+}
+
+/** Bytes requested by the size probe; the first `read` is served from it. */
+const PROBE_BYTES = 65536;
+
+/**
+ * A file behind HTTP `Range` requests. `size()` costs one request for the
+ * first 64 KiB and learns the size from `Content-Range`; a `read` inside those
+ * bytes costs nothing. If the server ignores `Range` and answers 200 with the
+ * whole body, the body is kept and every later read is served from memory.
+ */
+export function httpSource(url: string, init?: RequestInit): ByteSource {
+  let whole: Uint8Array | undefined;
+  let head: Uint8Array | undefined;
+  let total: number | undefined;
+  let probe: Promise<void> | undefined;
+
+  const request = async (
+    offset: number,
+    length: number,
+    signal: AbortSignal | null | undefined,
+  ): Promise<Uint8Array> => {
+    const headers = new Headers(init?.headers);
+    headers.set("Range", `bytes=${offset}-${offset + length - 1}`);
+    const response = await fetch(url, { ...init, headers, signal: signal ?? init?.signal });
+    const range = /\/(\d+)\s*$/.exec(response.headers.get("Content-Range") ?? "");
+    if (response.status === 200) {
+      whole = new Uint8Array(await response.arrayBuffer());
+      total = whole.length;
+      return whole.subarray(offset, offset + length);
+    }
+    if (response.status === 416 && range) {
+      // The file is shorter than the range asked for (an empty file, for the probe).
+      total = Number(range[1]);
+      return new Uint8Array(0);
+    }
+    if (response.status !== 206) {
+      throw new Error(`vzc: HTTP ${response.status} ${response.statusText} for ${url}`);
+    }
+    if (range) total = Number(range[1]);
+    return new Uint8Array(await response.arrayBuffer());
+  };
+
+  const size = async (): Promise<number> => {
+    // A probe aborted by one caller must not poison the next one, so it is
+    // retried until it succeeds.
+    probe ??= request(0, PROBE_BYTES, undefined).then(
+      (bytes) => {
+        if (!whole) head = bytes;
+      },
+      (error: unknown) => {
+        probe = undefined;
+        throw error;
+      },
+    );
+    await probe;
+    if (total === undefined) {
+      // Content-Range is hidden from cross-origin scripts unless the server
+      // exposes it; Content-Length of a HEAD is always readable.
+      const response = await fetch(url, { ...init, method: "HEAD" });
+      const length = response.headers.get("Content-Length");
+      if (!response.ok || length === null) {
+        throw new Error(
+          `vzc: cannot learn the size of ${url} (no Content-Range, no Content-Length)`,
+        );
+      }
+      total = Number(length);
+    }
+    return total;
+  };
+
+  return {
+    size,
+    async read(offset, length, signal) {
+      signal?.throwIfAborted();
+      const kept = whole ?? head;
+      if (kept && (whole || offset + length <= kept.length)) {
+        return kept.subarray(offset, offset + length);
+      }
+      return request(offset, length, signal);
+    },
+  };
+}
+
+/** A `File` or `Blob`, read with `Blob.slice`. */
+export function blobSource(blob: Blob): ByteSource {
+  return {
+    size: () => Promise.resolve(blob.size),
+    async read(offset, length, signal) {
+      signal?.throwIfAborted();
+      const bytes = new Uint8Array(await blob.slice(offset, offset + length).arrayBuffer());
+      signal?.throwIfAborted();
+      return bytes;
+    },
+  };
+}
+
+/** Bytes already in memory. Reads are views, not copies. */
+export function bufferSource(bytes: ArrayBuffer | Uint8Array): ByteSource {
+  const all = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return {
+    size: () => Promise.resolve(all.length),
+    read(offset, length, signal) {
+      if (signal?.aborted) return Promise.reject(signal.reason);
+      return Promise.resolve(all.subarray(offset, offset + length));
+    },
+  };
+}

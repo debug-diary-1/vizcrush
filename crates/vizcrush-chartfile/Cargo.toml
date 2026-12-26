@@ -1,0 +1,15 @@
+[package]
+name = "vizcrush-chartfile"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Reference builder, reader and CLI for the .vzc chart file format"
+
+[lib]
+name = "vizcrush_chartfile"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vzc"
+path = "src/main.rs"

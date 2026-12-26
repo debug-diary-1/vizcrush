@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>TimeSeriesSession index, in the browser</title>
+    <!-- The built packages are served as they are, so the bare specifiers they
+         use for each other are mapped here. -->
+    <script type="importmap">
+      {
+        "imports": {
+          "@vizcrush/core": "/packages/core/dist/index.js",
+          "@vizcrush/downsample/wasm/": "/packages/downsample/wasm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <pre id="log">Run with: node benchmarks/pyramid/run-session-browser.mjs</pre>
+    <script type="module">
+      // The comparison of session-index.bench.mjs, in a browser: the same
+      // generated series, spans, width, budget and median of 15. One thing
+      // differs. A browser clock is coarse (5 µs when the page is cross-origin
+      // isolated, 100 µs otherwise), so a sample is a batch of calls long
+      // enough to measure and the time is divided by the batch size.
+      import { TimeSeriesSession } from "/packages/downsample/dist/session.js";
+
+      const WIDTH_CSS_PIXELS = 2_000;
+      const WARM_UPS = 3;
+      const SAMPLES = 15;
+      const APPEND_POINTS = 10_000;
+      const MIN_SAMPLE_MS = 2;
+      const log = document.getElementById("log");
+      const say = (text) => {
+        log.textContent += `\n${text}`;
+      };
+
+      function median(values) {
+        const sorted = [...values].sort((a, b) => a - b);
+        const middle = Math.floor(sorted.length / 2);
+        return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+      }
+
+      async function timeView(session, request, options) {
+        // One call to size the batch, then warm-ups and samples of that size.
+        let started = performance.now();
+        let result = await session.view(request, options);
+        const once = performance.now() - started;
+        const calls = Math.min(500, Math.max(1, Math.ceil(MIN_SAMPLE_MS / Math.max(once, 0.005))));
+        const samples = [];
+        for (let run = 0; run < WARM_UPS + SAMPLES; run += 1) {
+          started = performance.now();
+          for (let call = 0; call < calls; call += 1) result = await session.view(request, options);
+          const elapsed = (performance.now() - started) / calls;
+          if (run >= WARM_UPS) samples.push(elapsed);
+        }
+        return { ms: median(samples), calls, result };
+      }
+
+      window.runSessionBench = async function runSessionBench({ points }) {
+        if (!Number.isSafeInteger(points) || points < APPEND_POINTS) {
+          throw new RangeError(`points must be an integer of at least ${APPEND_POINTS}`);
+        }
+        let seed = 7;
+        const random = () => {
+          seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+          return seed / 4_294_967_296;
+        };
+        const randomWalk = (length, startX, startY) => {
+          const x = new Float64Array(length);
+          const y = new Float64Array(length);
+          let value = startY;
+          for (let index = 0; index < length; index += 1) {
+            value += random() - 0.5;
+            x[index] = startX + index;
+            y[index] = value;
+          }
+          return { x, y };
+        };
+
+        const options = {
+          capacity: points,
+          maxOutputPoints: 8_000,
+          pointsPerPixel: 4,
+          maxIngestionBatchPoints: APPEND_POINTS,
+        };
+        say(`building two sessions of ${points.toLocaleString("en-US")} points`);
+        const indexed = new TimeSeriesSession({ ...options, index: true });
+        const plain = new TimeSeriesSession(options);
+        {
+          const source = randomWalk(points, 0, 0);
+          indexed.load(source.x, source.y);
+          plain.load(source.x, source.y);
+        }
+
+        const spans = [10_000, 100_000, 1_000_000, 10_000_000, points].filter(
+          (span, position, all) => span <= points && all.indexOf(span) === position,
+        );
+        const views = [];
+        for (const span of spans) {
+          const xMin = Math.floor((points - span) / 2);
+          const request = { xMin, xMax: xMin + span - 1, widthCssPixels: WIDTH_CSS_PIXELS };
+          const withIndex = await timeView(indexed, request, {});
+          // The baseline is asked for the JS backend, as in the Node script, so
+          // the WASM boundary copy is not counted against it.
+          const withoutIndex = await timeView(plain, request, { backend: "js" });
+          if (
+            withIndex.result.visiblePoints !== span ||
+            withoutIndex.result.visiblePoints !== span
+          ) {
+            throw new Error(`expected ${span} visible points`);
+          }
+          views.push({
+            visiblePoints: span,
+            indexMs: withIndex.ms,
+            baselineMs: withoutIndex.ms,
+            speedup: withoutIndex.ms / withIndex.ms,
+            indexCallsPerSample: withIndex.calls,
+            baselineCallsPerSample: withoutIndex.calls,
+            indexOutputPoints: withIndex.result.x.length,
+            baselineOutputPoints: withoutIndex.result.x.length,
+            indexReason: withIndex.result.reason,
+            baselineReason: withoutIndex.result.reason,
+            indexBackend: withIndex.result.backend,
+            baselineBackend: withoutIndex.result.backend,
+          });
+          say(
+            `${span.toLocaleString("en-US")} visible: ${withIndex.ms.toFixed(4)} ms with the index, ` +
+              `${withoutIndex.ms.toFixed(3)} ms without`,
+          );
+        }
+
+        // Appends run after the views and continue the series, so both rings wrap.
+        const appendSamples = { indexed: [], plain: [] };
+        let nextX = points;
+        for (let run = 0; run < WARM_UPS + SAMPLES; run += 1) {
+          const batch = randomWalk(APPEND_POINTS, nextX, 0);
+          nextX += APPEND_POINTS;
+          for (const [name, session] of [
+            ["indexed", indexed],
+            ["plain", plain],
+          ]) {
+            const started = performance.now();
+            session.append(batch.x, batch.y);
+            const elapsed = performance.now() - started;
+            if (run >= WARM_UPS) appendSamples[name].push(elapsed);
+          }
+        }
+
+        const indexedBytes = indexed.state.bufferBytes;
+        const plainBytes = plain.state.bufferBytes;
+        return {
+          benchmark: "session-index",
+          data: "generated random walk, x = 0..points-1",
+          points,
+          widthCssPixels: WIDTH_CSS_PIXELS,
+          pointsPerPixel: options.pointsPerPixel,
+          maxOutputPoints: options.maxOutputPoints,
+          warmUps: WARM_UPS,
+          samples: SAMPLES,
+          statistic: "median of samples; a sample is a batch of calls lasting at least 2 ms",
+          crossOriginIsolated: globalThis.crossOriginIsolated === true,
+          userAgent: navigator.userAgent,
+          views,
+          append: {
+            points: APPEND_POINTS,
+            indexMs: median(appendSamples.indexed),
+            baselineMs: median(appendSamples.plain),
+          },
+          memory: {
+            indexCapacityBytes: indexedBytes.indexCapacityBytes,
+            indexShareOfOneColumn: indexedBytes.indexCapacityBytes / (points * 8),
+            indexedTotalAccountedCapacityBytes: indexedBytes.totalAccountedCapacityBytes,
+            baselineTotalAccountedCapacityBytes: plainBytes.totalAccountedCapacityBytes,
+          },
+        };
+      };
+      window.sessionBenchReady = true;
+    </script>
+  </body>
+</html>

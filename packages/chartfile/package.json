@@ -1,0 +1,48 @@
+{
+  "name": "@vizcrush/chartfile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reader and in-memory builder for .vzc chart files: viewports that cost screen pixels, fetched with HTTP range requests",
+  "keywords": [
+    "m4",
+    "range-requests",
+    "timeseries",
+    "visualization"
+  ],
+  "homepage": "https://github.com/debug-diary-1/vizcrush#readme",
+  "bugs": {
+    "url": "https://github.com/debug-diary-1/vizcrush/issues"
+  },
+  "license": "MIT",
+  "author": "vizcrush contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/debug-diary-1/vizcrush.git",
+    "directory": "packages/chartfile"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    },
+    "./node": {
+      "import": "./dist/node.js",
+      "types": "./dist/node.d.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

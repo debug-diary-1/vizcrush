@@ -1,0 +1,637 @@
+//! `vzc`: build, inspect, query and verify `.vzc` chart files.
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use vizcrush_chartfile::csv::{csv_to_columns, CsvOptions};
+use vizcrush_chartfile::fixture::{write_fixture, FixtureKind};
+use vizcrush_chartfile::json::{write_number, write_string};
+use vizcrush_chartfile::verify::{verify, VerifyOptions};
+use vizcrush_chartfile::{
+    build_explicit, build_uniform, Aligned, BuildOptions, BuildSummary, Dtype, Error, Reader,
+    SeekSource, View,
+};
+
+const USAGE: &str = "\
+vzc: build, inspect, query and verify .vzc chart files
+
+USAGE
+  vzc build --y <raw file> --dtype <i16|i32|f32|f64> (--start <num> --step <num> | --x <raw f64 file>)
+            [--base 64] [--meta key=value ...] [--temp-dir <dir>] -o <out.vzc>
+  vzc build --csv <file> --y-col <N> [--x-col <N>] [--start <num> --step <num>] [--dtype f64]
+            [--has-header] [--base 64] [--meta key=value ...] [--temp-dir <dir>] -o <out.vzc>
+  vzc info <file.vzc>
+  vzc snap <file.vzc> --x-min <A> --x-max <B> --width <W>
+  vzc query <file.vzc> --x-min <A> --x-max <B> --width <W> [--raw-limit <N>]
+  vzc query <file.vzc> --level <L> --first-bucket <K> --buckets-per-column <M> --width <W>
+  vzc verify <file.vzc> [--viewports 100] [--seed 1] [--base 64 | --any-ladder]
+  vzc fixture --kind <uniform-i32|uniform-f64|explicit-f64> --count <N> --seed <S> --out-prefix <P>
+
+Raw files are headerless little-endian arrays. CSV columns are numbered from 0.
+--level is an index into the header's \"levels\" (0 is the coarsest).
+Exit status: 0 success, 1 failure, 2 usage error.";
+
+/// A failed command: a usage error (exit 2) or a runtime failure (exit 1).
+enum Failure {
+    Usage(String),
+    Run(String),
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        Failure::Run(e.to_string())
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Failure::Run(format!("I/O error: {e}"))
+    }
+}
+
+/// A request the file cannot answer because of its arguments is a usage error.
+fn request_error(e: Error) -> Failure {
+    match e {
+        Error::Invalid(message) => Failure::Usage(message),
+        other => other.into(),
+    }
+}
+
+fn usage<T>(message: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure::Usage(message.into()))
+}
+
+/// Parsed command line: positionals and `--name value` options in order.
+struct Args {
+    positional: Vec<String>,
+    options: Vec<(String, String)>,
+}
+
+impl Args {
+    /// `valued` options take the next argument (or `--name=value`); `flags` take none.
+    fn parse(raw: &[String], valued: &[&str], flags: &[&str]) -> Result<Args, Failure> {
+        let mut args = Args {
+            positional: Vec::new(),
+            options: Vec::new(),
+        };
+        let mut i = 0;
+        while i < raw.len() {
+            let arg = &raw[i];
+            i += 1;
+            let is_option = arg.starts_with("--")
+                || (arg.starts_with('-') && arg.len() == 2 && !arg.as_bytes()[1].is_ascii_digit());
+            if !is_option {
+                args.positional.push(arg.clone());
+                continue;
+            }
+            let (name, inline) = match arg.split_once('=') {
+                Some((name, value)) if arg.starts_with("--") => {
+                    (name.to_string(), Some(value.to_string()))
+                }
+                _ => (arg.clone(), None),
+            };
+            let name = if name == "-o" {
+                "--out".to_string()
+            } else {
+                name
+            };
+            if flags.contains(&name.as_str()) {
+                if inline.is_some() {
+                    return usage(format!("option {name} takes no value"));
+                }
+                args.options.push((name, String::new()));
+            } else if valued.contains(&name.as_str()) {
+                let value = match inline {
+                    Some(value) => value,
+                    None => {
+                        let value = raw.get(i).cloned();
+                        i += 1;
+                        match value {
+                            Some(value) => value,
+                            None => return usage(format!("option {name} needs a value")),
+                        }
+                    }
+                };
+                args.options.push((name, value));
+            } else {
+                return usage(format!("unknown option {arg}"));
+            }
+        }
+        Ok(args)
+    }
+
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.options
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    fn get(&self, name: &str) -> Result<Option<&str>, Failure> {
+        let values = self.all(name);
+        match values.len() {
+            0 => Ok(None),
+            1 => Ok(Some(values[0])),
+            _ => usage(format!("option {name} is given more than once")),
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.options.iter().any(|(n, _)| n == name)
+    }
+
+    fn required(&self, name: &str) -> Result<&str, Failure> {
+        match self.get(name)? {
+            Some(value) => Ok(value),
+            None => usage(format!("missing required option {name}")),
+        }
+    }
+
+    fn number(&self, name: &str) -> Result<Option<f64>, Failure> {
+        match self.get(name)? {
+            None => Ok(None),
+            Some(text) => match text.parse::<f64>() {
+                Ok(v) if v.is_finite() => Ok(Some(v)),
+                _ => usage(format!("option {name}: {text:?} is not a finite number")),
+            },
+        }
+    }
+
+    fn required_number(&self, name: &str) -> Result<f64, Failure> {
+        match self.number(name)? {
+            Some(v) => Ok(v),
+            None => usage(format!("missing required option {name}")),
+        }
+    }
+
+    fn unsigned(&self, name: &str) -> Result<Option<u64>, Failure> {
+        match self.get(name)? {
+            None => Ok(None),
+            Some(text) => match text.parse::<u64>() {
+                Ok(v) => Ok(Some(v)),
+                Err(_) => usage(format!(
+                    "option {name}: {text:?} is not a non-negative integer"
+                )),
+            },
+        }
+    }
+
+    fn required_unsigned(&self, name: &str) -> Result<u64, Failure> {
+        match self.unsigned(name)? {
+            Some(v) => Ok(v),
+            None => usage(format!("missing required option {name}")),
+        }
+    }
+
+    fn one_file(&self, what: &str) -> Result<&str, Failure> {
+        match self.positional.as_slice() {
+            [path] => Ok(path),
+            [] => usage(format!("missing {what}")),
+            _ => usage(format!(
+                "expected one {what}, got {}",
+                self.positional.len()
+            )),
+        }
+    }
+}
+
+fn open_reader(path: &str) -> Result<Reader<SeekSource<File>>, Failure> {
+    let file = File::open(path).map_err(|e| Failure::Run(format!("cannot open {path}: {e}")))?;
+    Reader::open(SeekSource(file)).map_err(|e| Failure::Run(format!("{path}: {e}")))
+}
+
+fn open_input(path: &str) -> Result<File, Failure> {
+    File::open(path).map_err(|e| Failure::Run(format!("cannot open {path}: {e}")))
+}
+
+fn dtype_option(args: &Args, default: Option<Dtype>) -> Result<Dtype, Failure> {
+    match (args.get("--dtype")?, default) {
+        (Some(name), _) => match Dtype::parse(name) {
+            Some(dtype) => Ok(dtype),
+            None => usage(format!(
+                "option --dtype: {name:?} is not one of i16, i32, f32, f64"
+            )),
+        },
+        (None, Some(dtype)) => Ok(dtype),
+        (None, None) => usage("missing required option --dtype"),
+    }
+}
+
+/// Temporary raw columns written from a CSV, removed on drop.
+struct Scratch(Vec<PathBuf>);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn cmd_build(raw: &[String]) -> Result<(), Failure> {
+    let args = Args::parse(
+        raw,
+        &[
+            "--y",
+            "--x",
+            "--dtype",
+            "--start",
+            "--step",
+            "--base",
+            "--meta",
+            "--temp-dir",
+            "--out",
+            "--csv",
+            "--x-col",
+            "--y-col",
+        ],
+        &["--has-header"],
+    )?;
+    if !args.positional.is_empty() {
+        return usage(format!("unexpected argument {:?}", args.positional[0]));
+    }
+    let out_path = PathBuf::from(args.required("--out")?);
+    let mut options = BuildOptions::default();
+    if let Some(base) = args.unsigned("--base")? {
+        options.base = base;
+    }
+    let mut meta = Vec::new();
+    for entry in args.all("--meta") {
+        match entry.split_once('=') {
+            Some((key, value)) => meta.push((key.to_string(), value.to_string())),
+            None => return usage(format!("option --meta: {entry:?} is not key=value")),
+        }
+    }
+    if !meta.is_empty() {
+        options.meta = Some(meta);
+    }
+    let temp_dir = match args.get("--temp-dir")? {
+        Some(dir) => PathBuf::from(dir),
+        None => match out_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+    };
+    options.temp_dir = Some(temp_dir.clone());
+
+    let start = args.number("--start")?;
+    let step = args.number("--step")?;
+    let uniform = match (start, step) {
+        (Some(start), Some(step)) => Some((start, step)),
+        (None, None) => None,
+        _ => return usage("--start and --step go together"),
+    };
+
+    let mut scratch = Scratch(Vec::new());
+    let (y_path, x_path, dtype) = if let Some(csv_path) = args.get("--csv")? {
+        if args.has("--y") || args.has("--x") {
+            return usage("--csv cannot be combined with --y or --x");
+        }
+        let x_col = args.unsigned("--x-col")?.map(|c| c as usize);
+        let y_col = args.required_unsigned("--y-col")? as usize;
+        let dtype = dtype_option(&args, Some(Dtype::F64))?;
+        if x_col.is_some() == uniform.is_some() {
+            return usage("give either --x-col (explicit x) or --start and --step (uniform x)");
+        }
+        let csv_options = CsvOptions {
+            x_col,
+            y_col,
+            has_header: args.has("--has-header"),
+            dtype,
+        };
+        let stem = format!(".vzc-csv-{}", std::process::id());
+        let y_tmp = temp_dir.join(format!("{stem}.y"));
+        let x_tmp = temp_dir.join(format!("{stem}.x"));
+        scratch.0.push(y_tmp.clone());
+        scratch.0.push(x_tmp.clone());
+        let input = BufReader::new(open_input(csv_path)?);
+        let mut y_out = BufWriter::new(File::create(&y_tmp)?);
+        let mut x_out = BufWriter::new(File::create(&x_tmp)?);
+        csv_to_columns(input, &csv_options, &mut x_out, &mut y_out)
+            .map_err(|e| Failure::Run(format!("{csv_path}: {e}")))?;
+        drop(y_out);
+        drop(x_out);
+        (y_tmp, x_col.map(|_| x_tmp), dtype)
+    } else {
+        for name in ["--x-col", "--y-col"] {
+            if args.has(name) {
+                return usage(format!("{name} needs --csv"));
+            }
+        }
+        if args.has("--has-header") {
+            return usage("--has-header needs --csv");
+        }
+        let y_path = PathBuf::from(args.required("--y")?);
+        let dtype = dtype_option(&args, None)?;
+        let x_path = args.get("--x")?.map(PathBuf::from);
+        if x_path.is_some() == uniform.is_some() {
+            return usage("give either --x (explicit x) or --start and --step (uniform x)");
+        }
+        (y_path, x_path, dtype)
+    };
+
+    let began = Instant::now();
+    let mut y_file = open_input(&y_path.to_string_lossy())?;
+    let mut out = File::create(&out_path)
+        .map_err(|e| Failure::Run(format!("cannot create {}: {e}", out_path.display())))?;
+    let result = match (&x_path, uniform) {
+        (Some(x_path), _) => {
+            let mut x_file = open_input(&x_path.to_string_lossy())?;
+            build_explicit(&mut x_file, &mut y_file, dtype, &options, &mut out)
+        }
+        (None, Some((start, step))) => {
+            build_uniform(&mut y_file, dtype, start, step, &options, &mut out)
+        }
+        (None, None) => {
+            return usage("give either --x (explicit x) or --start and --step (uniform x)")
+        }
+    };
+    drop(out);
+    let summary = match result {
+        Ok(summary) => summary,
+        Err(e) => {
+            let _ = fs::remove_file(&out_path);
+            return Err(e.into());
+        }
+    };
+    report_build(&summary, &out_path, began.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn report_build(summary: &BuildSummary, out_path: &Path, seconds: f64) {
+    let rows = summary.header.count;
+    let raw_y = summary.header.y.byte_length;
+    let rate = if seconds > 0.0 {
+        rows as f64 / seconds
+    } else {
+        0.0
+    };
+    let share = if raw_y > 0 {
+        100.0 * summary.index_bytes as f64 / raw_y as f64
+    } else {
+        0.0
+    };
+    eprintln!(
+        "built {} ({} mode, {})",
+        out_path.display(),
+        summary.header.mode.name(),
+        summary.header.y.dtype
+    );
+    eprintln!("  rows        {rows}");
+    eprintln!(
+        "  time        {seconds:.3} s ({:.1} million rows/s)",
+        rate / 1e6
+    );
+    eprintln!("  levels      {}", summary.header.levels.len());
+    eprintln!("  header      {} bytes", summary.header_json.len());
+    eprintln!(
+        "  index       {} bytes ({share:.2}% of raw y)",
+        summary.index_bytes
+    );
+    eprintln!("  raw y       {raw_y} bytes");
+    eprintln!("  file        {} bytes", summary.file_bytes);
+}
+
+fn cmd_info(raw: &[String]) -> Result<(), Failure> {
+    let args = Args::parse(raw, &[], &[])?;
+    let reader = open_reader(args.one_file("chart file")?)?;
+    let mut text = reader.header_json().to_string();
+    text.push('\n');
+    emit(&text)
+}
+
+fn emit(text: &str) -> Result<(), Failure> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    lock.write_all(text.as_bytes())?;
+    lock.flush()?;
+    Ok(())
+}
+
+fn cmd_snap(raw: &[String]) -> Result<(), Failure> {
+    let args = Args::parse(raw, &["--x-min", "--x-max", "--width"], &[])?;
+    let path = args.one_file("chart file")?;
+    let x_min = args.required_number("--x-min")?;
+    let x_max = args.required_number("--x-max")?;
+    let width = args.required_unsigned("--width")?;
+    let reader = open_reader(path)?;
+    let snap = reader.snap(x_min, x_max, width).map_err(request_error)?;
+    let mut o = String::from("{\"xMin\":");
+    write_number(&mut o, snap.x_min);
+    o.push_str(",\"xMax\":");
+    write_number(&mut o, snap.x_max);
+    o.push_str(&format!(
+        ",\"width\":{},\"aligned\":{{\"level\":{},\"firstBucket\":{},\"bucketsPerColumn\":{}}}}}\n",
+        snap.width, snap.aligned.level, snap.aligned.first_bucket, snap.aligned.buckets_per_column
+    ));
+    emit(&o)
+}
+
+fn view_json(view: &View) -> String {
+    let mut o = String::with_capacity(64 + view.x.len() * 24);
+    o.push_str("{\"mode\":");
+    write_string(&mut o, view.mode.name());
+    o.push_str(",\"exact\":");
+    o.push_str(if view.exact { "true" } else { "false" });
+    for (name, values) in [("x", &view.x), ("y", &view.y)] {
+        o.push_str(",\"");
+        o.push_str(name);
+        o.push_str("\":[");
+        for (i, v) in values.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            write_number(&mut o, *v);
+        }
+        o.push(']');
+    }
+    o.push_str("}\n");
+    o
+}
+
+fn cmd_query(raw: &[String]) -> Result<(), Failure> {
+    let args = Args::parse(
+        raw,
+        &[
+            "--x-min",
+            "--x-max",
+            "--width",
+            "--raw-limit",
+            "--level",
+            "--first-bucket",
+            "--buckets-per-column",
+        ],
+        &[],
+    )?;
+    let path = args.one_file("chart file")?;
+    let width = args.required_unsigned("--width")?;
+    let by_level =
+        args.has("--level") || args.has("--first-bucket") || args.has("--buckets-per-column");
+    let by_range = args.has("--x-min") || args.has("--x-max") || args.has("--raw-limit");
+    // Check the whole command line before touching the file.
+    enum Request {
+        Aligned(Aligned),
+        Range(f64, f64, Option<u64>),
+    }
+    let request = match (by_level, by_range) {
+        (true, true) => return usage(
+            "give either --x-min/--x-max or --level/--first-bucket/--buckets-per-column, not both",
+        ),
+        (false, false) => {
+            return usage(
+                "give --x-min and --x-max, or --level, --first-bucket and --buckets-per-column",
+            )
+        }
+        (true, false) => {
+            let level = args.required_unsigned("--level")? as usize;
+            let first_text = args.required("--first-bucket")?;
+            let first_bucket = match first_text.parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    return usage(format!(
+                        "option --first-bucket: {first_text:?} is not an integer"
+                    ))
+                }
+            };
+            let buckets_per_column = args.required_unsigned("--buckets-per-column")?;
+            Request::Aligned(Aligned {
+                level,
+                first_bucket,
+                buckets_per_column,
+            })
+        }
+        (false, true) => Request::Range(
+            args.required_number("--x-min")?,
+            args.required_number("--x-max")?,
+            args.unsigned("--raw-limit")?,
+        ),
+    };
+    let mut reader = open_reader(path)?;
+    let view = match request {
+        Request::Aligned(aligned) => reader
+            .view_aligned(&aligned, width)
+            .map_err(request_error)?,
+        Request::Range(x_min, x_max, raw_limit) => reader
+            .view(x_min, x_max, width, raw_limit)
+            .map_err(request_error)?,
+    };
+    emit(&view_json(&view))
+}
+
+fn cmd_verify(raw: &[String]) -> Result<(), Failure> {
+    let args = Args::parse(raw, &["--viewports", "--seed", "--base"], &["--any-ladder"])?;
+    let path = args.one_file("chart file")?;
+    let mut options = VerifyOptions::default();
+    if let Some(viewports) = args.unsigned("--viewports")? {
+        options.viewports = viewports;
+    }
+    if let Some(seed) = args.unsigned("--seed")? {
+        options.seed = seed as u32;
+    }
+    if args.has("--any-ladder") {
+        if args.has("--base") {
+            return usage("--base and --any-ladder exclude each other");
+        }
+        options.ladder_base = None;
+    } else if let Some(base) = args.unsigned("--base")? {
+        if base == 0 {
+            return usage("--base must be at least 1");
+        }
+        options.ladder_base = Some(base);
+    }
+    let mut reader = open_reader(path)?;
+    let began = Instant::now();
+    let report = verify(&mut reader, &options)?;
+    eprintln!(
+        "{path}: {} points, {} levels, {} records re-derived; viewports checked: {} aligned, {} raw, {} approximate ({:.1} s)",
+        report.points,
+        report.levels,
+        report.records,
+        report.aligned,
+        report.raw,
+        report.approximate,
+        began.elapsed().as_secs_f64()
+    );
+    if report.ok() {
+        emit("ok\n")
+    } else {
+        for problem in &report.problems {
+            eprintln!("MISMATCH {problem}");
+        }
+        Err(Failure::Run(format!("{} mismatches", report.problem_count)))
+    }
+}
+
+fn cmd_fixture(raw: &[String]) -> Result<(), Failure> {
+    let args = Args::parse(raw, &["--kind", "--count", "--seed", "--out-prefix"], &[])?;
+    if !args.positional.is_empty() {
+        return usage(format!("unexpected argument {:?}", args.positional[0]));
+    }
+    let kind_name = args.required("--kind")?;
+    let kind = match FixtureKind::parse(kind_name) {
+        Some(kind) => kind,
+        None => {
+            return usage(format!(
+                "option --kind: {kind_name:?} is not one of uniform-i32, uniform-f64, explicit-f64"
+            ))
+        }
+    };
+    let count = args.required_unsigned("--count")?;
+    let seed = args.required_unsigned("--seed")?;
+    if seed > u64::from(u32::MAX) {
+        return usage("option --seed must fit in 32 bits");
+    }
+    let prefix = args.required("--out-prefix")?;
+    let mut y = BufWriter::new(File::create(format!("{prefix}.y"))?);
+    if kind.has_x() {
+        let mut x = BufWriter::new(File::create(format!("{prefix}.x"))?);
+        write_fixture(kind, count, seed as u32, &mut x, &mut y)?;
+    } else {
+        write_fixture(kind, count, seed as u32, &mut io::sink(), &mut y)?;
+    }
+    eprintln!(
+        "wrote {count} points to {prefix}.y{}",
+        if kind.has_x() {
+            format!(" and {prefix}.x")
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
+fn run(raw: &[String]) -> Result<(), Failure> {
+    let (command, rest) = match raw.split_first() {
+        Some(split) => split,
+        None => return usage("missing command"),
+    };
+    match command.as_str() {
+        "build" => cmd_build(rest),
+        "info" => cmd_info(rest),
+        "snap" => cmd_snap(rest),
+        "query" => cmd_query(rest),
+        "verify" => cmd_verify(rest),
+        "fixture" => cmd_fixture(rest),
+        "help" | "--help" | "-h" => emit(&format!("{USAGE}\n")),
+        other => usage(format!("unknown command {other:?}")),
+    }
+}
+
+fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let code = match run(&raw) {
+        Ok(()) => 0,
+        Err(Failure::Usage(message)) => {
+            eprintln!("vzc: {message}\n\n{USAGE}");
+            2
+        }
+        Err(Failure::Run(message)) => {
+            eprintln!("vzc: {message}");
+            1
+        }
+    };
+    std::process::exit(code);
+}

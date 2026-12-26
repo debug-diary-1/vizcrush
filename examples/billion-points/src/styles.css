@@ -1,0 +1,123 @@
+:root {
+  color-scheme: light dark;
+  --vzc-bg: #ffffff;
+  --vzc-ink: #16181d;
+  --vzc-muted: #5f6b7a;
+  --vzc-grid: #e3e6eb;
+  --vzc-line: #1558c0;
+  --vzc-accent: #c2410c;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --vzc-bg: #0e1116;
+    --vzc-ink: #e6e9ef;
+    --vzc-muted: #8d96a5;
+    --vzc-grid: #252b35;
+    --vzc-line: #6cb6ff;
+    --vzc-accent: #ffa657;
+  }
+}
+
+:root[data-theme="dark"] {
+  --vzc-bg: #0e1116;
+  --vzc-ink: #e6e9ef;
+  --vzc-muted: #8d96a5;
+  --vzc-grid: #252b35;
+  --vzc-line: #6cb6ff;
+  --vzc-accent: #ffa657;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--vzc-bg);
+  color: var(--vzc-ink);
+  font:
+    15px/1.55 system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+}
+
+main {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 28px 20px 40px;
+}
+
+.eyebrow {
+  margin: 0 0 6px;
+  color: var(--vzc-muted);
+  font:
+    12px/1.4 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+h1 {
+  margin: 0 0 10px;
+  font-size: clamp(22px, 3.4vw, 30px);
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.lede,
+.notes p {
+  max-width: 74ch;
+  margin: 0 0 14px;
+}
+
+.notes {
+  margin-top: 18px;
+  color: var(--vzc-muted);
+  font-size: 14px;
+}
+
+.notes strong {
+  color: var(--vzc-ink);
+}
+
+code {
+  font:
+    0.92em ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+}
+
+#chart {
+  height: clamp(400px, 64vh, 600px);
+  margin-top: 18px;
+}
+
+/* Measurement layout: the chart alone, edge to edge, so the canvas has exactly
+   as many device-pixel columns as the window. */
+.bench main {
+  max-width: none;
+  padding: 0;
+}
+
+.bench .intro,
+.bench .notes {
+  display: none;
+}
+
+.bench #chart {
+  height: 100vh;
+  margin: 0;
+}
+
+@media (max-width: 520px) {
+  main {
+    padding: 18px 12px 28px;
+  }
+}

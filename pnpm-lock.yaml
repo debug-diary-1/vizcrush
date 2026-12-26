@@ -414,6 +414,16 @@ importers:
         specifier: 'catalog:'
         version: 8.2.6(@types/node@25.9.5)
 
+  examples/billion-points:
+    dependencies:
+      '@vizcrush/chartfile':
+        specifier: workspace:*
+        version: link:../../packages/chartfile
+    devDependencies:
+      vite:
+        specifier: 'catalog:'
+        version: 8.2.6(@types/node@25.9.5)
+
   examples/chartgpu-integration:
     dependencies:
       '@vizcrush/bin':
@@ -1217,6 +1227,15 @@ importers:
         specifier: workspace:^
         version: link:../core
     devDependencies:
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+
+  packages/chartfile:
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.13.3
       typescript:
         specifier: 'catalog:'
         version: 7.0.2

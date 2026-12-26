@@ -318,6 +318,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vizcrush-chartfile"
+version = "0.1.0"
+
+[[package]]
 name = "vizcrush-core"
 version = "0.1.0"
 

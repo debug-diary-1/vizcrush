@@ -10,6 +10,7 @@
 | `@vizcrush/ai`         | `1.0.1` | `autoOptimize`, `computeShapeVector`, `detectAnomalies`, `detectChangepoints`, `parseDataQuery`, `shapeSimilarity`, `summarize`, `summarizeForLLM`                                                                                                                                                                                                 |
 | `@vizcrush/bin`        | `1.1.1` | `bin1d`, `bin1dCore`, `bin2d`, `bin2dBounds`, `bin2dCore`, `bin2dGpu`, `bin2dWithBackend`, `binKernels`, `hexbin`, `hexbinCore`, `rebaseToF32`                                                                                                                                                                                                     |
 | `@vizcrush/bin3d`      | `1.0.1` | `bin3d`, `bin3dCore`, `bin3dKernels`                                                                                                                                                                                                                                                                                                               |
+| `@vizcrush/chartfile`  | `0.1.0` | `ChartFile`, `blobSource`, `bufferSource`, `buildChartFile`, `httpSource`                                                                                                                                                                                                                                                                          |
 | `@vizcrush/core`       | `2.1.0` | `DEFAULT_AUTO_THRESHOLD`, `createWasmLoader`, `defineKernel`, `detectCapabilities`, `init`, `selectBackend`                                                                                                                                                                                                                                        |
 | `@vizcrush/downsample` | `1.1.1` | `downsampleKernels`, `ltob`, `ltobCore`, `lttb`, `lttbCore`, `lttbSync`, `m4`, `m4Core`, `minMaxLttb`, `minMaxLttbCore`                                                                                                                                                                                                                            |
 | `@vizcrush/mcp-server` | `3.0.0` | `TOOLS`, `createServer`                                                                                                                                                                                                                                                                                                                            |
@@ -45,12 +46,13 @@
 - `vizcrush_stats`
 - `vizcrush_summarize`
 
-## Runnable examples (43)
+## Runnable examples (44)
 
 - `ai-playground`
 - `arrow-data-pipeline`
 - `backend-lab`
 - `benchmark-3d`
+- `billion-points`
 - `chartgpu-integration`
 - `countmin-sketch`
 - `d3-large-scatter`
