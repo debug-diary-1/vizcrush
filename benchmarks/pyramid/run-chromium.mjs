@@ -300,6 +300,8 @@ try {
       choice.columnWidth ?? (choice.viewport.xMax - choice.viewport.xMin) / flags.columns;
     // For a raw viewport: the points the window was cut to hold.
     if (choice.points !== undefined) sample.pointsExpected = choice.points;
+    // And the points the measurement is described as reading (64 per column).
+    if (choice.documented !== undefined) sample.pointsDocumented = choice.documented;
     const log = dataLog();
     sample.serverRequests = log.requests;
     sample.serverBytes = log.bytes;
@@ -315,13 +317,21 @@ try {
       samples: samples.length,
       modes: [...new Set(samples.map((sample) => sample.mode))],
       // Whether every sample is the measurement its name says: answered in
-      // this mode, exactly, and (raw) holding the points its window was cut for.
+      // this mode, exactly, and (raw) holding the points its window was cut
+      // for, which must be the documented 64 per column: a window that repeated
+      // x values made smaller is a reduced workload, not the one described.
       asDescribed: samples.every(
         (sample) =>
           sample.mode === mode &&
           sample.exact &&
-          (sample.pointsExpected === undefined || sample.visiblePoints === sample.pointsExpected),
+          (sample.pointsExpected === undefined || sample.visiblePoints === sample.pointsExpected) &&
+          (sample.pointsDocumented === undefined ||
+            sample.visiblePoints === sample.pointsDocumented),
       ),
+      reducedWorkloadSamples: samples.filter(
+        (sample) =>
+          sample.pointsDocumented !== undefined && sample.visiblePoints < sample.pointsDocumented,
+      ).length,
       allExact: samples.every((sample) => sample.exact),
       visiblePoints: summarize(
         samples.map((sample) => sample.visiblePoints),

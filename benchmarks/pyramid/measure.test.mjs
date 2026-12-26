@@ -225,6 +225,21 @@ describe("cold viewports", () => {
     }
   });
 
+  it("reports the documented count beside a window that repeated x made smaller", () => {
+    // Runs of 48,000 equal x values: a window can only hold 96,000 points.
+    const x = Array.from({ length: 960_000 }, (_, i) => Math.floor(i / 48_000));
+    const header = { mode: "explicit", count: x.length };
+    const choice = coldRawViewport(header, 2000, mulberry32(3), (index) => x[index]);
+    expect(choice.points).toBe(96_000);
+    expect(held(x, choice.viewport)).toBe(96_000);
+    expect(choice.documented).toBe(128_000);
+    // A full window says the same count twice.
+    const uniform = { mode: "uniform", count: 1_000_000, x: { start: 0, step: 1 } };
+    const full = coldRawViewport(uniform, 2000, mulberry32(3));
+    expect(full.points).toBe(128_000);
+    expect(full.documented).toBe(128_000);
+  });
+
   it("skips an explicit file whose samples all share one x", () => {
     const header = { mode: "explicit", count: 500_000 };
     const choice = coldRawViewport(header, 2000, mulberry32(1), () => 42);

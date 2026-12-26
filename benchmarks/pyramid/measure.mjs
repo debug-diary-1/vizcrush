@@ -290,7 +290,8 @@ export function coldAlignedViewport(header, width, random) {
  * `[x[a], x[a + points])` with `a` moved back to the first sample that shares
  * its x, so it holds at most `points` samples, and fewer only where equal x
  * values straddle its right edge. `points` in the result is the count it
- * holds. A file with too few samples, or one whose equal x values leave no
+ * holds and `documented` the count the measurement is described as reading
+ * (64 per column); a window that holds fewer is a reduced workload. A file with too few samples, or one whose equal x values leave no
  * such window, gets `{ skipped }`.
  *
  * @param {object} header the file's header
@@ -312,6 +313,7 @@ export function coldRawViewport(header, width, random, xAt) {
     return {
       viewport: { xMin: start + first * step, xMax: start + (first + points) * step, width },
       points,
+      documented: points,
     };
   }
   /** The first sample whose x is at least `value`. */
@@ -332,7 +334,9 @@ export function coldRawViewport(header, width, random, xAt) {
     const xMax = xAt(from + points);
     const to = lowerBound(xMax);
     // Equal x values across the whole stretch leave nothing between the edges.
-    if (to - from >= points / 2) return { viewport: { xMin, xMax, width }, points: to - from };
+    if (to - from >= points / 2) {
+      return { viewport: { xMin, xMax, width }, points: to - from, documented: points };
+    }
   }
   return {
     skipped: `no window of about ${points} points could be cut between distinct x values (too many samples share one x)`,
