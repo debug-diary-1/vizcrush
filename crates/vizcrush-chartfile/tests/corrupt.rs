@@ -5,7 +5,7 @@ mod common;
 
 use common::{bursty_x, explicit_file, open, series, uniform_file};
 use vizcrush_chartfile::verify::{verify, VerifyOptions};
-use vizcrush_chartfile::{Aligned, BuildOptions, Dtype, Reader};
+use vizcrush_chartfile::{Aligned, BuildOptions, Dtype, Reader, ViewMode};
 
 fn uniform_sample() -> Vec<u8> {
     let options = BuildOptions {
@@ -427,6 +427,282 @@ fn corrupt_explicit_records_give_errors() {
     let mut reader = Reader::open(bad.as_slice()).unwrap();
     assert!(reader.view_aligned(&whole, 1).is_err());
     poke(&bad);
+}
+
+/// An explicit f64 file whose levels have directories of many entries and
+/// whose buckets are narrow (so that zoomed-out views use a level).
+fn long_explicit_sample() -> (Vec<u8>, f64, f64) {
+    let n = 40_000usize;
+    let xs: Vec<f64> = (0..n)
+        .map(|i| 1000.0 + i as f64 * 0.25 + ((i * 37) % 11) as f64 * 0.01)
+        .collect();
+    let options = BuildOptions {
+        base: 2,
+        ..BuildOptions::default()
+    };
+    let file = explicit_file(&xs, &series(n, 11, Dtype::F64), Dtype::F64, &options);
+    (file, xs[0], xs[n - 1] + 1.0)
+}
+
+fn whole_level(level: usize) -> Aligned {
+    Aligned {
+        level,
+        first_bucket: 0,
+        buckets_per_column: 1 << 40,
+    }
+}
+
+fn levels_only() -> VerifyOptions {
+    VerifyOptions {
+        viewports: 0,
+        seed: 1,
+        ladder_base: None,
+    }
+}
+
+/// The reader must refuse `bad` as corrupt on the aligned view of the whole
+/// level and on the zoomed-out view that used that level in the clean file,
+/// and `verify` must report it.
+fn assert_rejected(bad: &[u8], level: usize, range: (f64, f64), width: u64, what: &str) {
+    let mut reader = Reader::open(bad).unwrap();
+    let message = match reader.view_aligned(&whole_level(level), 1) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("{what}: the aligned view answered"),
+    };
+    assert!(message.contains("corrupt file"), "{what}: {message}");
+    let mut reader = Reader::open(bad).unwrap();
+    let message = match reader.view(range.0, range.1, width, Some(0)) {
+        Err(error) => error.to_string(),
+        Ok(view) => panic!("{what}: the view answered in {:?} mode", view.mode),
+    };
+    assert!(message.contains("corrupt file"), "{what}: {message}");
+    let report = verify(&mut Reader::open(bad).unwrap(), &levels_only()).unwrap();
+    assert!(!report.ok(), "{what}: verify missed it");
+    let report = verify(
+        &mut Reader::open(bad).unwrap(),
+        &VerifyOptions {
+            viewports: 3,
+            seed: 4,
+            ladder_base: None,
+        },
+    )
+    .unwrap();
+    assert!(!report.ok(), "{what}: verify with viewports missed it");
+    poke(bad);
+}
+
+#[test]
+fn corrupt_directories_are_rejected() {
+    let (file, x_min, x_max) = long_explicit_sample();
+    let header = open(&file).header().clone();
+    // The zoomed-out view and the level it uses in the clean file.
+    let width = 2000u64;
+    let clean = open(&file).view(x_min, x_max, width, Some(0)).unwrap();
+    assert_eq!(clean.mode, ViewMode::Approximate);
+    let level = clean.level.unwrap();
+    assert!(open(&file).view_aligned(&whole_level(level), 1).is_ok());
+    let dir = header.levels[level].dir.clone().unwrap();
+    let entries = (dir.byte_length / 8) as usize;
+    assert!(entries >= 8, "only {entries} directory entries");
+    let at = |i: usize| dir.offset as usize + 8 * i;
+    let read =
+        |file: &[u8], i: usize| f64::from_le_bytes(file[at(i)..at(i) + 8].try_into().unwrap());
+    let write = |file: &mut [u8], i: usize, v: f64| {
+        file[at(i)..at(i) + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    let values: Vec<f64> = (0..entries).map(|i| read(&file, i)).collect();
+    assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // Not nondecreasing: reversed, two neighbours swapped, one entry far off.
+    let mut reversed = file.clone();
+    for (i, v) in values.iter().rev().enumerate() {
+        write(&mut reversed, i, *v);
+    }
+    let mut swapped = file.clone();
+    write(&mut swapped, 3, values[4]);
+    write(&mut swapped, 4, values[3]);
+    let mut low = file.clone();
+    write(&mut low, entries - 1, values[0] - 1.0);
+    // Not finite.
+    let mut nan = file.clone();
+    write(&mut nan, 2, f64::NAN);
+    let mut infinite = file.clone();
+    write(&mut infinite, entries - 1, f64::INFINITY);
+    for (bad, what) in [
+        (&reversed, "reversed directory"),
+        (&swapped, "two entries swapped"),
+        (&low, "last entry below the first"),
+        (&nan, "NaN entry"),
+        (&infinite, "infinite entry"),
+    ] {
+        assert!(
+            Reader::open(bad.as_slice())
+                .unwrap()
+                .directory(level)
+                .is_err(),
+            "{what}: the directory loaded"
+        );
+        assert_rejected(bad, level, (x_min, x_max), width, what);
+    }
+
+    // Still sorted, but not the xFirst of the record it indexes: the first
+    // entry, an entry in the middle and the last one, moved a little.
+    for i in [0, 3, entries - 1] {
+        for delta in [-1e-3, 1e-3] {
+            let mut bad = file.clone();
+            write(&mut bad, i, values[i] + delta);
+            // The directory by itself looks fine …
+            assert!(Reader::open(bad.as_slice())
+                .unwrap()
+                .directory(level)
+                .is_ok());
+            // … the records it indexes give it away.
+            let what = format!("entry {i} moved by {delta}");
+            assert_rejected(&bad, level, (x_min, x_max), width, &what);
+        }
+    }
+    // The same, seen from the record: its xFirst no longer matches.
+    let rb = header.record_bytes as usize;
+    let record = header.levels[level].offset as usize + 512 * rb;
+    let mut bad = file.clone();
+    let x_first = f64::from_le_bytes(bad[record..record + 8].try_into().unwrap());
+    bad[record..record + 8].copy_from_slice(&(x_first - 1e-3).to_le_bytes());
+    assert_rejected(
+        &bad,
+        level,
+        (x_min, x_max),
+        width,
+        "xFirst of record 512 moved",
+    );
+    // Records out of x order, and xLast before xFirst.
+    let mut bad = file.clone();
+    let other = record + rb;
+    let next_first = f64::from_le_bytes(bad[other..other + 8].try_into().unwrap());
+    bad[record + 8..record + 16].copy_from_slice(&(next_first + 1.0).to_le_bytes());
+    assert_rejected(
+        &bad,
+        level,
+        (x_min, x_max),
+        width,
+        "xLast past the next xFirst",
+    );
+    let mut bad = file.clone();
+    bad[record + 8..record + 16].copy_from_slice(&(x_first - 0.5).to_le_bytes());
+    assert_rejected(&bad, level, (x_min, x_max), width, "xLast before xFirst");
+}
+
+#[test]
+fn corrupt_record_values_are_rejected() {
+    let n = 40_000usize;
+    let (explicit, e_min, e_max) = long_explicit_sample();
+    let uniform_f64 = uniform_file(
+        &series(n, 12, Dtype::F64),
+        Dtype::F64,
+        0.0,
+        1.0,
+        &BuildOptions::default(),
+    );
+    let uniform_f32 = uniform_file(
+        &series(n, 13, Dtype::F32),
+        Dtype::F32,
+        0.0,
+        1.0,
+        &BuildOptions::default(),
+    );
+    let uniform_i32 = uniform_file(
+        &series(n, 14, Dtype::I32),
+        Dtype::I32,
+        0.0,
+        1.0,
+        &BuildOptions::default(),
+    );
+    let uniform_range = (0.0, n as f64);
+    let cases: [(&str, &Vec<u8>, (f64, f64)); 4] = [
+        ("explicit f64", &explicit, (e_min, e_max)),
+        ("uniform f64", &uniform_f64, uniform_range),
+        ("uniform f32", &uniform_f32, uniform_range),
+        ("uniform i32", &uniform_i32, uniform_range),
+    ];
+    let width = 100u64;
+    for (name, file, range) in cases {
+        let header = open(file).header().clone();
+        let dtype = header.y.dtype;
+        let size = dtype.size() as usize;
+        let clean = open(file).view(range.0, range.1, width, Some(0)).unwrap();
+        assert_eq!(clean.mode, ViewMode::Approximate, "{name}");
+        let level = clean.level.unwrap();
+        let info = &header.levels[level];
+        assert!(info.records > 20, "{name}");
+        let skip = if name.starts_with("explicit") { 24 } else { 0 };
+        // The first, last, min and max of record `r`, as doubles.
+        let fields = |r: u64| -> [f64; 4] {
+            let at = (info.offset + r * header.record_bytes) as usize + skip;
+            let mut out = [0.0; 4];
+            for (i, value) in out.iter_mut().enumerate() {
+                *value = dtype.decode(&file[at + i * size..]);
+            }
+            out
+        };
+        let with_fields = |r: u64, values: [f64; 4]| -> Vec<u8> {
+            let at = (info.offset + r * header.record_bytes) as usize + skip;
+            let mut bytes = Vec::new();
+            for v in values {
+                dtype.encode(v, &mut bytes);
+            }
+            let mut bad = (*file).clone();
+            bad[at..at + 4 * size].copy_from_slice(&bytes);
+            bad
+        };
+        for r in [0, 7, info.records - 1] {
+            let [first, last, min, max] = fields(r);
+            assert!(min <= first && first <= max && min <= last && last <= max);
+            let mut broken: Vec<(&str, [f64; 4])> = vec![
+                ("min above max", [first, last, max + 2.0, min - 2.0]),
+                ("first above max", [max + 3.0, last, min, max]),
+                ("first below min", [min - 3.0, last, min, max]),
+                ("last above max", [first, max + 3.0, min, max]),
+                ("last below min", [first, min - 3.0, min, max]),
+            ];
+            if dtype == Dtype::F32 || dtype == Dtype::F64 {
+                broken.extend([
+                    ("NaN first", [f64::NAN, last, min, max]),
+                    ("NaN last", [first, f64::NAN, min, max]),
+                    ("NaN min", [first, last, f64::NAN, max]),
+                    ("NaN max", [first, last, min, f64::NAN]),
+                    ("infinite max", [first, last, min, f64::INFINITY]),
+                    ("infinite min", [first, last, f64::NEG_INFINITY, max]),
+                    (
+                        "infinite first and max",
+                        [f64::INFINITY, last, min, f64::INFINITY],
+                    ),
+                    (
+                        "infinite last and min",
+                        [first, f64::NEG_INFINITY, f64::NEG_INFINITY, max],
+                    ),
+                ]);
+            }
+            for (what, values) in broken {
+                let bad = with_fields(r, values);
+                let what = format!("{name}, record {r}: {what}");
+                assert_rejected(&bad, level, range, width, &what);
+            }
+        }
+        // The checks cost nothing extra: only records a query reads are
+        // looked at, so a view elsewhere on the level still answers.
+        if !name.starts_with("explicit") {
+            let [first, last, min, max] = fields(0);
+            let bad = with_fields(0, [first, last, max + 2.0, min - 2.0]);
+            let elsewhere = Aligned {
+                level,
+                first_bucket: 5,
+                buckets_per_column: 1,
+            };
+            let mut reader = Reader::open(bad.as_slice()).unwrap();
+            let got = reader.view_aligned(&elsewhere, 8).unwrap();
+            let want = open(file).view_aligned(&elsewhere, 8).unwrap();
+            assert_eq!(got.y, want.y, "{name}");
+        }
+    }
 }
 
 #[test]

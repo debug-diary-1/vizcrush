@@ -130,11 +130,11 @@ the reader hardening, with identical counts.
 | 7   | 49 KB in 1 request (uniform); 164 KB in 2 requests (ticks); opening a file is one more request of 64 KiB                                                                              | met                    |
 | 8   | 541 KB for 4-byte samples; 1.05 MB for 8-byte samples; 2.08 MB for ticks                                                                                                              | met for 4-byte uniform |
 | 9   | 20.83% for uniform files; 28.1% for ticks; 7.2% for the cluster trace                                                                                                                 | met for uniform        |
-| 10  | 111 to 154 million samples per second for uniform files with other work running; 20 million for ticks, 30 million for the cluster trace                                               | met for uniform        |
+| 10  | 128 to 137 million samples per second on the billion-sample file and 118 to 120 million on a 100-million-sample file, one pinned core; 19 to 20 million for 61 million ticks          | met for uniform        |
 | 11  | 42 of 42 referee files and 21 of 21 conformance cases byte-identical                                                                                                                  | met                    |
 
 The billion-sample file is 116 days of one seismometer channel at 100 Hz
-(`benchmarks/pyramid/datasets/`), 4.83 GB, built in 6.5 s with a peak of 10 MB
+(`benchmarks/pyramid/datasets/`), 4.83 GB, built in 7.3 to 7.8 s with a peak of 10 MB
 of memory. 102,885 of its samples fill gaps in the recording by repeating the
 last value.
 

@@ -2,7 +2,7 @@
 //! columns by definition, and random viewports of each kind compared with the
 //! brute-force reference.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::fixture::Mulberry32;
 use crate::header::{Mode, XInfo};
 use crate::reader::{Aligned, Columns, Reader, Record, Source, View, ViewMode};
@@ -114,17 +114,34 @@ pub fn verify<S: Source>(reader: &mut Reader<S>, options: &VerifyOptions) -> Res
         levels: reader.header().levels.len(),
         ..Default::default()
     };
-    match reader.header().mode {
-        Mode::Uniform => verify_uniform_levels(reader, options, &mut report)?,
-        Mode::Explicit => verify_explicit_levels(reader, options, &mut report)?,
-    }
+    let levels = match reader.header().mode {
+        Mode::Uniform => verify_uniform_levels(reader, options, &mut report),
+        Mode::Explicit => verify_explicit_levels(reader, options, &mut report),
+    };
+    rejected(&mut report, levels)?;
     let mut rng = Mulberry32(options.seed);
     for _ in 0..options.viewports {
-        aligned_viewport(reader, &mut rng, &mut report)?;
-        range_viewport(reader, &mut rng, false, &mut report)?;
-        range_viewport(reader, &mut rng, true, &mut report)?;
+        let viewports = aligned_viewport(reader, &mut rng, &mut report)
+            .and_then(|()| range_viewport(reader, &mut rng, false, &mut report))
+            .and_then(|()| range_viewport(reader, &mut rng, true, &mut report));
+        if rejected(&mut report, viewports)? {
+            break;
+        }
     }
     Ok(report)
+}
+
+/// A file the reader refuses as corrupt is a finding of the check, not a
+/// failure to run it. Returns whether that happened.
+fn rejected(report: &mut VerifyReport, result: Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(Error::Format(message)) => {
+            report.problem(format!("the reader rejects the file: {message}"));
+            Ok(true)
+        }
+        Err(other) => Err(other),
+    }
 }
 
 fn check_extremes(

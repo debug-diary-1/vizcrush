@@ -138,6 +138,55 @@ describe("corrupt explicit files", () => {
     expect(await ask(bytes)).toEqual(["aligned", "approximate", "raw"]);
   });
 
+  test("a directory that sends the reader to the wrong records is an error", async () => {
+    const view = new DataView(good.buffer);
+    const entries = level.dir!.byteLength / 8;
+    const at = (r: number): number => series.x![start(r)];
+    // Entry 0 is the first x of the series, whatever else the directory says.
+    for (const value of [1e9, series.x![0] - 1, at(3)]) {
+      const bytes = good.slice();
+      new DataView(bytes.buffer).setFloat64(level.dir!.offset, value, true);
+      for (const answer of await ask(bytes)) {
+        expect((answer as Error).message).toMatch(/directory entry 0 is .*, and the first x is/);
+      }
+    }
+    // Reversed: in a level with one entry that is entry 0 again; with more, the order.
+    for (const l of header.levels) {
+      const bytes = good.slice();
+      const k = l.dir!.byteLength / 8;
+      for (let i = 0; i < k; i++) {
+        new DataView(bytes.buffer).setFloat64(l.dir!.offset + i * 8, 1e13 - i, true);
+      }
+      const file = await open(bytes);
+      await expect(
+        file.view({ xMin: at(10), xMax: at(1900), width: 20 }, { rawLimit: 0 }),
+      ).rejects.toThrow(/corrupt file: levels\[\d+\] directory entry [01] is/);
+    }
+    // Finite and in order, but entry 1 claims record 512 starts where record
+    // 300 or record 700 does: the run it selects does not hold the viewport.
+    expect(entries).toBeGreaterThanOrEqual(3);
+    for (const [claimed, lo, hi] of [
+      [300, 400, 450],
+      [700, 560, 600],
+    ]) {
+      const bytes = good.slice();
+      new DataView(bytes.buffer).setFloat64(
+        level.dir!.offset + 8,
+        view.getFloat64(level.offset + claimed * header.recordBytes, true),
+        true,
+      );
+      const file = await open(bytes);
+      for (const rawLimit of [0, 1e9]) {
+        await expect(
+          file.view({ xMin: at(lo), xMax: at(hi), width: 25 }, { rawLimit }),
+          `${claimed} ${rawLimit}`,
+        ).rejects.toThrow(
+          /corrupt file: levels\[\d+\] (directory does not match records|record 512)/,
+        );
+      }
+    }
+  });
+
   test("raw x out of order is an error, also past the end of the viewport", async () => {
     for (const [value, reason] of [
       [NaN, /corrupt file: x\[\d+\] is NaN/],
@@ -156,6 +205,97 @@ describe("corrupt explicit files", () => {
         ),
         String(value),
       ).rejects.toThrow(reason);
+    }
+  });
+});
+
+describe("level records whose values no writer could have written", () => {
+  // first, last, min, max of a record, as the reader must refuse them.
+  const damage: [string, (v: number[], yMin: number, yMax: number) => number[]][] = [
+    ["min above max", ([f, l, lo, hi]) => [f, l, hi + 1, lo]],
+    ["first below min", ([, l, lo, hi]) => [lo - 1, l, lo, hi]],
+    ["first above max", ([, l, lo, hi]) => [hi + 1, l, lo, hi]],
+    ["last below min", ([f, , lo, hi]) => [f, lo - 1, lo, hi]],
+    ["last above max", ([f, , lo, hi]) => [f, hi + 1, lo, hi]],
+    ["min below the series", ([f, l, , hi], yMin) => [f, l, yMin - 1, hi]],
+    ["max above the series", ([f, l, lo], _, yMax) => [f, l, lo, yMax + 1]],
+  ];
+  const floats: [string, (v: number[]) => number[]][] = [
+    ["NaN min and max", ([f, l]) => [f, l, NaN, NaN]],
+    ["NaN first", ([, l, lo, hi]) => [NaN, l, lo, hi]],
+    ["NaN last", ([f, , lo, hi]) => [f, NaN, lo, hi]],
+    ["NaN max", ([f, l, lo]) => [f, l, lo, NaN]],
+    ["infinite min and max", ([f, l]) => [f, l, -Infinity, Infinity]],
+  ];
+  const y64 = fixture("uniform-f64", 40_000, 41).y as Float64Array;
+  const files: [string, Uint8Array, boolean][] = [
+    ["uniform i16", buildChartFile({ y: Int16Array.from(y64, (v) => Math.round(v * 50)) }), false],
+    ["uniform i32", buildChartFile({ y: fixture("uniform-i32", 40_000, 42).y }), false],
+    ["uniform f32", buildChartFile({ y: Float32Array.from(y64) }), true],
+    ["uniform f64", buildChartFile({ y: y64 }), true],
+    [
+      "explicit i32",
+      buildChartFile({
+        ...fixture("explicit-f64", 40_000, 43),
+        y: Int32Array.from(y64, (v) => Math.round(v * 50)),
+      }),
+      false,
+    ],
+    [
+      "explicit f32",
+      buildChartFile({ ...fixture("explicit-f64", 40_000, 44), y: Float32Array.from(y64) }),
+      true,
+    ],
+    ["explicit f64", buildChartFile(fixture("explicit-f64", 40_000, 45)), true],
+  ];
+
+  test.each(files)("%s: refused in aligned and approximate viewports", async (_, good, float) => {
+    const sound = await open(good);
+    const h = sound.header;
+    const size = { i16: 2, i32: 4, f32: 4, f64: 8 }[h.y.dtype];
+    const get = { i16: "getInt16", i32: "getInt32", f32: "getFloat32", f64: "getFloat64" }[
+      h.y.dtype
+    ] as "getFloat64";
+    const set = get.replace("get", "set") as "setFloat64";
+    const levelIndex = h.levels.length - 1;
+    const level = h.levels[levelIndex];
+    const r = Math.floor(level.records / 2);
+    const at = level.offset + r * h.recordBytes + (h.mode === "explicit" ? 24 : 0);
+    const values = [0, 1, 2, 3].map((i) => new DataView(good.buffer)[get](at + i * size, true));
+    // The whole series from the finest level: bucket by bucket, and as an x
+    // range with columns two buckets wide (no finer level, none too wide).
+    const span = sound.xMax - sound.xMin;
+    const buckets = h.mode === "uniform" ? level.records : Math.floor(span / level.bucket) + 1;
+    const whole = { xMin: sound.xMin, xMax: sound.xMax, width: Math.floor(buckets / 2) };
+    const ask = async (bytes: Uint8Array): Promise<unknown[]> => {
+      const file = await open(bytes);
+      return Promise.allSettled([
+        file.view({
+          xMin: 0,
+          xMax: 1,
+          width: buckets,
+          aligned: { level: levelIndex, firstBucket: 0, bucketsPerColumn: 1 },
+        }),
+        file.view(whole, { rawLimit: 0 }),
+      ]).then((all) => all.map((a) => (a.status === "rejected" ? a.reason : a.value.mode)));
+    };
+    expect(await ask(good)).toEqual(["aligned", "approximate"]);
+
+    for (const [name, change] of [
+      ...damage.map(([n, c]) => [n, (v: number[]) => c(v, h.y.min, h.y.max)] as const),
+      ...(float ? floats : []),
+    ]) {
+      const bytes = good.slice();
+      const data = new DataView(bytes.buffer);
+      change(values).forEach((v, i) => data[set](at + i * size, v, true));
+      for (const answer of await ask(bytes)) {
+        expect(answer, name).toBeInstanceOf(Error);
+        expect((answer as Error).message, name).toMatch(
+          new RegExp(
+            `^vzc: corrupt file: levels\\[${levelIndex}\\] record ${r} has first .*, last .*, min .*, max .* \\(y is`,
+          ),
+        );
+      }
     }
   });
 });

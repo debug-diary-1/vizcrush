@@ -463,6 +463,13 @@ impl<S: Source> Reader<S> {
             let raw = self.fetch(dir.offset, dir.byte_length)?;
             let mut values = with_room(dir.byte_length / 8)?;
             Dtype::F64.decode_into(&raw, &mut values);
+            // The search over the directory is only sound when it is sorted.
+            if values.iter().any(|x| !x.is_finite()) {
+                return format_err("corrupt file: a level directory has a non-finite entry");
+            }
+            if values.windows(2).any(|pair| pair[1] < pair[0]) {
+                return format_err("corrupt file: a level directory is not in increasing order");
+            }
             self.dirs[level] = Some(values);
         }
         Ok(self.dirs[level].as_deref().unwrap_or(&[]))
@@ -823,6 +830,9 @@ impl<S: Source> Reader<S> {
         while r < r1 {
             let end = (r + per_chunk).min(r1);
             let records = self.read_records(level, r, end)?;
+            for rec in &records {
+                check_values(rec)?;
+            }
             for (i, rec) in records.iter().enumerate() {
                 let k = r + i as u64;
                 let begin = k * bucket;
@@ -874,6 +884,7 @@ impl<S: Source> Reader<S> {
         while r < total {
             let end = (r + per_chunk).min(total);
             let records = self.read_records(level, r, end)?;
+            self.check_explicit_records(level, r, &records)?;
             for rec in &records {
                 // A record's point count is the next record's start minus its own.
                 let valid = rec.start >= 0.0 && rec.start < n && rec.start.fract() == 0.0;
@@ -883,6 +894,12 @@ impl<S: Source> Reader<S> {
                 if let Some(prev) = previous {
                     if rec.start <= prev.start {
                         return format_err("level record start indices do not increase");
+                    }
+                    // Two buckets never share an x, so the order is strict.
+                    if rec.x_first <= prev.x_last {
+                        return format_err(
+                            "corrupt file: level records are not in increasing x order",
+                        );
                     }
                     if !visit(&piece_of(&prev, (rec.start - prev.start) as u64))? {
                         return Ok(());
@@ -895,6 +912,35 @@ impl<S: Source> Reader<S> {
         }
         if let Some(prev) = previous {
             visit(&piece_of(&prev, (n - prev.start) as u64))?;
+        }
+        Ok(())
+    }
+
+    /// What can be checked on explicit records `[r0, ..)` as they are read:
+    /// their own fields, and the directory entry of every record that has
+    /// one (the directory is loaded before any record is searched for).
+    fn check_explicit_records(&self, level: usize, r0: u64, records: &[Record]) -> Result<()> {
+        let stride = match &self.header.levels[level].dir {
+            Some(dir) => dir.stride.max(1),
+            None => 1,
+        };
+        let directory = self.dirs.get(level).and_then(|dir| dir.as_deref());
+        for (i, rec) in records.iter().enumerate() {
+            check_values(rec)?;
+            if !rec.x_first.is_finite() || !rec.x_last.is_finite() || rec.x_last < rec.x_first {
+                return format_err("corrupt file: a level record has an invalid xFirst or xLast");
+            }
+            let index = r0 + i as u64;
+            if let (Some(directory), true) = (directory, index.is_multiple_of(stride)) {
+                let entry = usize::try_from(index / stride)
+                    .ok()
+                    .and_then(|at| directory.get(at));
+                if entry != Some(&rec.x_first) {
+                    return format_err(
+                        "corrupt file: a level directory entry is not the xFirst of its record",
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -947,6 +993,24 @@ fn with_room<T>(count: u64) -> Result<Vec<T>> {
         return invalid("not enough memory to load that range");
     }
     Ok(out)
+}
+
+/// The `y` fields of a level record, in either mode: finite, `min <= max`,
+/// and `first` and `last` inside `[min, max]`. A record that fails cannot
+/// have come from a builder, and would draw a wrong or broken column.
+fn check_values(rec: &Record) -> Result<()> {
+    if !rec.min.is_finite() || !rec.max.is_finite() {
+        return format_err("corrupt file: a level record has a non-finite min or max");
+    }
+    if rec.max < rec.min {
+        return format_err("corrupt file: a level record has min greater than max");
+    }
+    // Written so that a NaN `first` or `last` fails too.
+    let inside = |v: f64| rec.min <= v && v <= rec.max;
+    if !inside(rec.first) || !inside(rec.last) {
+        return format_err("corrupt file: a level record has first or last outside min..max");
+    }
+    Ok(())
 }
 
 fn piece_of(rec: &Record, count: u64) -> Piece {
