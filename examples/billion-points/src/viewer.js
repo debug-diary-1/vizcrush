@@ -1299,18 +1299,12 @@ class Viewer {
   /** Change level keeping `anchor` (x relative to the origin) under `column`. */
   _zoomTo(zi, anchor, column) {
     const entry = this._ladder[zi];
-    const left = anchor - (column + 0.5) * entry.colX;
-    let k0 = Math.round(left / entry.colX);
-    if (entry.level >= 0 && entry.m === 1) {
-      // The reader decides which aligned viewport is nearest.
-      const snapped = this.chart.snap({
-        xMin: this._origin + left,
-        xMax: this._origin + left + this.columns * entry.colX,
-        width: this.columns,
-      });
-      if (snapped.aligned.level === entry.level) k0 = snapped.aligned.firstBucket;
-    }
-    this._setView(zi, k0);
+    // Columns are counted from the file's origin, and on a stored level a
+    // column is a bucket: the nearest whole column is the aligned viewport
+    // the reader's snap() would name for this window. It is found here in
+    // columns and not through x, because a large origin leaves x too coarse
+    // to tell neighbouring buckets apart, or the two ends of a window.
+    this._setView(zi, Math.round(anchor / entry.colX - (column + 0.5)));
   }
 
   /**

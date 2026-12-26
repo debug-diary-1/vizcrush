@@ -1150,6 +1150,40 @@ describe("viewer: the strip under the chart", () => {
     expect(viewer.stats.exact).toBe(true);
   });
 
+  it("takes the first step past 9 pixels of drag, 16 for a finger, and gives it back within 7 and 14", async () => {
+    // The figures the try-it README states; a strip pixel is a column here.
+    const { viewer, overview } = await opened();
+    for (const [more, leave, back] of [
+      [{}, 9, 7],
+      [{ pointerType: "touch" }, 16, 14],
+    ]) {
+      // Half a pixel either side of each figure: on it, rounding decides.
+      pointer(overview, "pointerdown", 300, more);
+      for (let gone = 1; gone <= leave - 0.5; gone += 0.5) {
+        pointer(overview, "pointermove", 300 + gone, more);
+        expect(viewer._zi, `${gone} gone`).toBe(0);
+      }
+      pointer(overview, "pointermove", 300 + leave + 0.5, more);
+      expect(viewer._zi).toBe(1);
+      for (let gone = leave; gone >= back + 0.5; gone -= 0.5) {
+        pointer(overview, "pointermove", 300 + gone, more);
+        expect(viewer._zi, `back to ${gone}`).toBe(1);
+      }
+      pointer(overview, "pointermove", 300 + back - 0.5, more);
+      expect(viewer._zi).toBe(0);
+      // The same going left, from the other edge.
+      pointer(overview, "pointermove", 300 - leave + 0.5, more);
+      expect(viewer._zi).toBe(0);
+      pointer(overview, "pointermove", 300 - leave - 0.5, more);
+      expect(viewer._zi).toBe(1);
+      pointer(overview, "pointermove", 300 - back - 0.5, more);
+      expect(viewer._zi).toBe(1);
+      pointer(overview, "pointermove", 300 - back + 0.5, more);
+      expect(viewer._zi).toBe(0);
+      pointer(overview, "pointerup", 300 - back, more);
+    }
+  });
+
   it("leaves the whole series alone on a click without a drag", async () => {
     const { viewer, overview, whole, count } = await opened();
     const moves = viewer._viewSeq;
@@ -1225,5 +1259,115 @@ describe("viewer: the strip under the chart", () => {
     expect(overview.style.cursor).toBe("grabbing");
     pointer(overview, "pointerup", (left + right) / 2);
     expect(overview.style.cursor).toBe("grab");
+  });
+});
+
+describe("viewer: zooming where x is too coarse to tell buckets apart", () => {
+  // A million samples 1e-5 apart at 1e16, where a double moves in steps of
+  // 2: the whole series spans five distinct values of x, and a window of a
+  // finer step has the same x at both ends.
+  const count = 1_000_000;
+  const coarse = () => reader.buildChartFile({ y: noise(count), xStart: 1e16, xStep: 1e-5 });
+  /** x from the origin of what is under `column`, counted in columns and not through x. */
+  const under = (viewer, column) => (viewer._k0 + column + 0.5) * viewer._ladder[viewer._zi].colX;
+
+  it("steps through every level, keeping what is under the pointer there", async () => {
+    const { viewer } = mount({ source: { bytes: coarse() } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    let aligned = 0;
+    let indistinct = 0;
+    while (viewer._zi < viewer._ladder.length - 1) {
+      const zi = viewer._zi;
+      const anchor = under(viewer, 300);
+      viewer.zoom(1, 300);
+      expect(viewer._zi).toBe(zi + 1);
+      const step = viewer._ladder[viewer._zi];
+      // Half a column for the whole column the view starts on.
+      expect(Math.abs(under(viewer, 300) - anchor)).toBeLessThanOrEqual(step.colX * 0.5001);
+      if (step.level < 0) continue;
+      aligned++;
+      await rest(viewer);
+      expect(viewer.stats, `level ${step.level}`).toMatchObject({
+        exact: true,
+        mode: "aligned",
+        failed: false,
+      });
+      if (viewer.stats.xMin === viewer.stats.xMax) indistinct++;
+    }
+    // Some of them are windows whose two ends x cannot tell apart.
+    expect(aligned).toBeGreaterThan(6);
+    expect(indistinct).toBeGreaterThan(1);
+  });
+
+  it("follows an edge of the strip's window through them", async () => {
+    const { viewer, overview } = mount({ source: { bytes: coarse() } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    const left = viewer._k0 * viewer._ladder[0].colX;
+    const event = (type, clientX) =>
+      overview.dispatchEvent({
+        type,
+        clientX,
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        preventDefault() {},
+      });
+    event("pointerdown", 797);
+    for (let x = 797; x >= 57; x -= 20) event("pointermove", x);
+    event("pointerup", 57);
+    await rest(viewer);
+    const step = viewer._ladder[viewer._zi];
+    // The right edge is 57 columns in from the left one: about 7% of the strip.
+    const share = (viewer.columns * step.colX) / (viewer.columns * viewer._ladder[0].colX);
+    expect(share).toBeGreaterThan(0.05);
+    expect(share).toBeLessThan(0.1);
+    expect(step.level).toBeGreaterThanOrEqual(0);
+    expect(viewer.stats).toMatchObject({ exact: true, mode: "aligned", failed: false });
+    // The left edge is held as far as the view's limits allow: the series
+    // begins nine columns of the whole-series step in from it, and no view
+    // reaches further before the data than half its width.
+    const held = Math.max(left, -Math.floor(viewer.columns / 2) * step.colX);
+    expect(Math.abs(viewer._k0 * step.colX - held)).toBeLessThanOrEqual(step.colX);
+  });
+
+  it("lands, where x is fine enough, on the viewport the reader's snap() names", async () => {
+    const bytes = reader.buildChartFile({ y: noise(count), xStart: 1.7e9, xStep: 0.01 });
+    const { viewer } = mount({ source: { bytes } });
+    expect(await settle(viewer.ready)).toMatchObject({ state: "resolved" });
+    let compared = 0;
+    for (const [steps, column] of [
+      [1, 400],
+      [2, 13],
+      [1, 799],
+      [-1, 250],
+      [3, 0],
+      [2, 611],
+      [-4, 77],
+      [5, 400],
+    ]) {
+      const from = viewer._ladder[viewer._zi];
+      const wanted = (viewer._k0 + column + 0.5) * from.colX;
+      viewer.zoom(steps, column);
+      const step = viewer._ladder[viewer._zi];
+      if (step.level < 0 || step.m !== 1) continue;
+      const leftEdge = wanted - (column + 0.5) * step.colX;
+      const snapped = viewer.chart.snap({
+        xMin: 1.7e9 + leftEdge,
+        xMax: 1.7e9 + leftEdge + viewer.columns * step.colX,
+        width: viewer.columns,
+      });
+      expect(snapped.aligned.level).toBe(step.level);
+      // Unless the view's limits moved it.
+      const half = Math.floor(viewer.columns / 2);
+      if (viewer._k0 <= -half || snapped.aligned.firstBucket <= -half) continue;
+      // Where the window's edge falls midway between two buckets, both are
+      // nearest and either may be named.
+      const between = Math.abs(((((leftEdge / step.colX) % 1) + 1) % 1) - 0.5) < 1e-6;
+      if (between)
+        expect(Math.abs(viewer._k0 - snapped.aligned.firstBucket)).toBeLessThanOrEqual(1);
+      else expect(viewer._k0).toBe(snapped.aligned.firstBucket);
+      if (!between) compared++;
+    }
+    expect(compared).toBeGreaterThan(3);
   });
 });
