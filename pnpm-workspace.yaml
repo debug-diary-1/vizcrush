@@ -67,6 +67,7 @@ overrides:
   "proxy-addr@<2.0.8": "2.0.8"
   "vue@<3.5.42": "3.5.43"
   "@vue/server-renderer@<3.5.42": "3.5.43"
+  "parse5@<8.1.1": "8.1.1"
 
 # ── Dependency build scripts ─────────────────────────────────
 # pnpm 12 fails the install on any unreviewed build script; list each
