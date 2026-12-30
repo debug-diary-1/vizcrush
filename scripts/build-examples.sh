@@ -33,6 +33,9 @@ echo "building examples into $OUT"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
+# The local binary by path: `npx` would download a package if it were missing.
+VP="$ROOT/node_modules/.bin/vp"
+
 built=0
 failed=0
 failures=""
@@ -42,7 +45,7 @@ for dir in examples/*/; do
   [ "$name" = "node_modules" ] && continue
   [ -f "$dir/index.html" ] || continue
 
-  if (cd "$dir" && npx vite build --base=./ --target=esnext --logLevel=error) >/tmp/vizcrush-example-build.log 2>&1; then
+  if (cd "$dir" && "$VP" build --base=./ --target=esnext --logLevel=error) >/tmp/vizcrush-example-build.log 2>&1; then
     mkdir -p "$OUT/$name"
     cp -R "$dir/dist/." "$OUT/$name/"
 

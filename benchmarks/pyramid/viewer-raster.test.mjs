@@ -4,7 +4,7 @@
 // point and every raw segment with the same one-pixel line rule.
 
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 // viewer.js imports only the reader, which the rasterizer does not use. It is
 // loaded here without it, so the test needs no built package.

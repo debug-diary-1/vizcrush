@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 import { summarizeVersions, validateVersionResults } from "./analyze-versions.mjs";
 import { summarizeEngines, validateEngineResults, validateNodeResults } from "./analyze.mjs";
 import { median } from "./stats.mjs";

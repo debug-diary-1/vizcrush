@@ -402,7 +402,7 @@ function endSelect(e: MouseEvent) {
 
   // Brute force comparison
   const t1 = performance.now();
-  let bfCount = 0;
+  let _bfCount = 0;
   for (let i = 0; i < pointCount; i++) {
     if (
       cloud.x[i] >= xMin &&
@@ -412,7 +412,7 @@ function endSelect(e: MouseEvent) {
       cloud.z[i] >= zMin &&
       cloud.z[i] <= zMax
     )
-      bfCount++;
+      _bfCount++;
   }
   const bfMs = performance.now() - t1;
 

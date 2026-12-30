@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test } from "vite-plus/test";
 import { fixture, mulberry32 } from "./fixture.js";
 
 describe("fixture generator", () => {

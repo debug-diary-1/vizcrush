@@ -15,7 +15,7 @@ Everything here was run in Chromium only. Firefox and WebKit runs are owed.
 | `session-browser.html`, `run-session-browser.mjs` | The same comparison in Chromium                                           |
 | [`try-it/`](try-it/README.md)                     | Builds a static folder with the viewer, the reader and a sample file      |
 | `measure.mjs`                                     | Statistics and the results-file writer the runners share                  |
-| `*.test.mjs`                                      | Unit tests, picked up by `npx vitest run benchmarks/pyramid`              |
+| `*.test.mjs`                                      | Unit tests, picked up by `pnpm exec vp test run benchmarks/pyramid`       |
 
 ## 1. Build a file from a recording
 
@@ -37,7 +37,7 @@ target/release/vzc verify /data/seismic-1b.vzc
 
 ```bash
 pnpm --filter @vizcrush/chartfile build
-(cd examples/billion-points && npx vite build --base=./ --target=esnext)
+(cd examples/billion-points && pnpm exec vp build --base=./ --target=esnext)
 node benchmarks/pyramid/serve.mjs --root examples/billion-points/dist \
   --mount /data/seismic-1b.vzc=/data/seismic-1b.vzc --port 8787
 # then open http://127.0.0.1:8787/?file=/data/seismic-1b.vzc
@@ -119,7 +119,7 @@ Opens the file on a new reader for every call and answers one aligned viewport o
 ## 6. Tests
 
 ```bash
-npx vitest run benchmarks/pyramid
+pnpm exec vp test run benchmarks/pyramid
 ```
 
 `serve.test.mjs` covers the range logic (suffix and open-ended ranges, clamping, 416, sizes beyond 32 bits) and the server end to end, a file replaced during a response included. `measure.test.mjs` covers the statistics and the choice of the cold viewports. `viewer-raster.test.mjs` checks that the viewer's rasterizer lights the same pixels from a per-column reduction as from the raw points, and the choice of the whole-series step. `viewer-lifecycle.test.mjs` mounts the viewer on a stand-in for the page and checks what its promises, its panel and its canvas do when files are opened, replaced, empty, unreadable or at the edges of what a double holds. `try-it/release.test.mjs` covers the lock and the all-or-nothing replacement of the static folder's files.

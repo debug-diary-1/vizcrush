@@ -52,7 +52,7 @@ pnpm typecheck           # tsc --noEmit per package
 # Tests
 pnpm test                # alias for test:all (cargo test + vitest)
 pnpm test:rust           # cargo test --workspace
-pnpm test:vitest         # vitest run
+pnpm test:vitest         # vp test run
 pnpm test:all            # Rust + JS together
 pnpm test:examples       # bash scripts/test-examples.sh
 

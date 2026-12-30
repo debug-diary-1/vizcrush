@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite"
+    "dev": "vp dev"
   },
   "dependencies": {
     "@vizcrush/aggregate": "workspace:*",
@@ -17,6 +17,7 @@
   "devDependencies": {
     "@types/three": "catalog:",
     "typescript": "catalog:",
-    "vite": "catalog:"
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
   }
 }

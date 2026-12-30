@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test } from "vite-plus/test";
 import * as fc from "fast-check";
 import { buildChartFile, ChartFile, type ChartView } from "./index.js";
 import { mulberry32 } from "./fixture.js";

@@ -36,20 +36,21 @@ catalog:
   "@vitejs/plugin-react": "6.1.1"
   detangle: "0.5.0"
   fast-check: "4.9.0"
-  oxfmt: "0.67.0"
-  oxlint: "1.82.0"
   playwright: "1.63.0"
   turbo: "2.10.12"
   typescript: "7.0.2"
-  vite: "8.2.6"
+  # vite-plus bundles Vitest, Oxlint and Oxfmt; `vite` is its core and must come
+  # from the same release. Upgrade both with `vp migrate`.
+  vite: "npm:@voidzero-dev/vite-plus-core@8.4.5000"
+  vite-plus: "1.12.0"
   vitepress: "1.6.4"
-  vitest: "5.0.5"
 
 # ── Security overrides ───────────────────────────────────────
 # CVE-driven pins enforced by the `pnpm audit --audit-level=high` CI gate.
 # pnpm 12 reads overrides only from this file (the package.json "pnpm"
 # field is no longer honored).
 overrides:
+  # Also keeps VitePress 1.x off Vite 8, whose build it crashes on.
   "vitepress>vite": "6.4.6"
   "@hono/node-server@<2.1.6": "2.1.6"
   "hono@<4.13.16": "4.13.16"
@@ -69,6 +70,8 @@ overrides:
   "vue@<3.5.42": "3.5.43"
   "@vue/server-renderer@<3.5.42": "3.5.43"
   "parse5@<8.1.1": "8.1.1"
+  # Every other consumer of Vite gets the Vite+ core.
+  "vite@*": "catalog:"
 
 # ── Dependency build scripts ─────────────────────────────────
 # pnpm 12 fails the install on any unreviewed build script; list each

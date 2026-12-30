@@ -91,7 +91,7 @@ The harness itself is under test — statistics, protocol, parity gate, server,
 analyzers, and sweep orchestration:
 
 ```bash
-pnpm exec vitest run benchmarks/campaign
+pnpm exec vp test run benchmarks/campaign
 ```
 
 Each runner starts its own static server on an ephemeral port, rooted at the

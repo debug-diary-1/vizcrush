@@ -1,6 +1,6 @@
 // Damaged files, lying servers and inputs outside the format: each is refused
 // with a reason rather than answered.
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import { fixture } from "./fixture.js";
 import type { ExplicitHeader } from "./header.js";
 import { bufferSource, buildChartFile, ChartFile, httpSource } from "./index.js";

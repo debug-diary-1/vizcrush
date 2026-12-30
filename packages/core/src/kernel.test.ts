@@ -1,4 +1,4 @@
-import { describe, test, expect } from "vitest";
+import { describe, test, expect } from "vite-plus/test";
 import { defineKernel, createWasmLoader } from "./kernel.js";
 import type { WasmLoader } from "./kernel.js";
 

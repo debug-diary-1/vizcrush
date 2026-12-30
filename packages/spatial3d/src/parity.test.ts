@@ -1,4 +1,4 @@
-import { describe, test, expect } from "vitest";
+import { describe, test, expect } from "vite-plus/test";
 import { injectWasmModuleForTesting, loadWasmForParity, parityMode } from "@vizcrush/core/parity";
 import { frustumCullCore } from "./cores.js";
 import { queryRange3d, spatial3dKernels } from "./index.js";

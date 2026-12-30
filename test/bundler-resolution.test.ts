@@ -17,7 +17,7 @@
  * failure mode is "the binary was never emitted", which is visible in the build
  * output and needs no browser to detect.
  */
-import { describe, expect, it, beforeAll } from "vitest";
+import { describe, expect, it, beforeAll } from "vite-plus/test";
 import { build } from "vite";
 import { readdir, readFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";

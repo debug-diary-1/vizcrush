@@ -56,7 +56,7 @@ cargo test --workspace
 pnpm turbo build
 
 # Run TypeScript tests
-npx vitest run
+pnpm exec vp test run
 
 # Run benchmarks
 node --experimental-vm-modules benchmarks/dist/runner.js
@@ -91,7 +91,7 @@ packages resolve each other through. CI runs both in the Lint job.
 We maintain two test suites:
 
 - **Rust tests** (`cargo test --workspace`) — algorithm correctness, edge cases, SIMD parity
-- **Vitest tests** (`npx vitest run`) — TS binding correctness, JS fallbacks, property-based testing
+- **Vitest tests** (`pnpm exec vp test run`) — TS binding correctness, JS fallbacks, property-based testing
 
 Property-based tests use [fast-check](https://github.com/dubzzz/fast-check) to verify invariants across random inputs.
 
@@ -116,7 +116,7 @@ with a version comment, and that `mise.toml`'s pinned pnpm version matches
 cargo test -p vizcrush-downsample
 
 # Single TS package
-npx vitest run packages/downsample/
+pnpm exec vp test run packages/downsample/
 ```
 
 ## Performance
@@ -148,7 +148,7 @@ fail the job on their own. The threshold is configurable via the
 
 1. Fork and create a feature branch
 2. Write tests for new functionality
-3. Ensure `cargo test --workspace` and `npx vitest run` pass
+3. Ensure `cargo test --workspace` and `pnpm exec vp test run` pass
 4. Run benchmarks if touching hot paths
 5. Keep PRs focused — one feature/fix per PR
 

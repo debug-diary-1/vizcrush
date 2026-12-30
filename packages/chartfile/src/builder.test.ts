@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test } from "vite-plus/test";
 import { bufferSource, buildChartFile, ChartFile, type ChartFileHeader } from "./index.js";
 import { fixture, mulberry32 } from "./fixture.js";
 

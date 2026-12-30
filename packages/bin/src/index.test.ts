@@ -1,4 +1,4 @@
-import { describe, test, expect } from "vitest";
+import { describe, test, expect } from "vite-plus/test";
 import * as fc from "fast-check";
 import { bin1d, bin2d, hexbin } from "./index.js";
 import { bin1dCore, bin2dCore, hexbinCore } from "./cores.js";

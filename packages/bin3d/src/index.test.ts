@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect } from "vite-plus/test";
 import { bin3d } from "./index.js";
 import { bin3dCore } from "./cores.js";
 

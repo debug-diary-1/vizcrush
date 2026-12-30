@@ -1,4 +1,4 @@
-import { describe, test, expect } from "vitest";
+import { describe, test, expect } from "vite-plus/test";
 import * as fc from "fast-check";
 import { lttb, lttbSync, minMaxLttb, m4, ltob } from "./index.js";
 

@@ -142,7 +142,7 @@ A `vizcrush-ai` Rust crate exists in `crates/` as a placeholder for future Rust/
 | ----------------------------- | ----------------------------------------------------------------------------------------- |
 | **Rust Tests**                | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, build WASM with `+simd128` |
 | **Lint + Format + Typecheck** | `pnpm lint` (oxlint `--deny-warnings`), `pnpm format:check` (oxfmt), `pnpm typecheck`     |
-| **TypeScript Build + Test**   | `pnpm turbo build`, `vitest run`                                                          |
+| **TypeScript Build + Test**   | `pnpm turbo build`, `vp test run`                                                         |
 | **Performance Regression**    | Run benchmarks, compare to `benchmarks/benchmark-baseline.json` (75% CI-noise threshold)  |
 | **Security Audit**            | Audit pnpm and Cargo dependencies                                                         |
 

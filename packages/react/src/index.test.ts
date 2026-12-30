@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, test, expect } from "vitest";
+import { describe, test, expect } from "vite-plus/test";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { useDownsample, useBin2d, useStats, useStreamingStats } from "./index.js";
 

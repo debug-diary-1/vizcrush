@@ -1,4 +1,4 @@
-import { describe, test, expect } from "vitest";
+import { describe, test, expect } from "vite-plus/test";
 import { detectCapabilities, selectBackend } from "./index.js";
 import type { Capabilities } from "./types.js";
 

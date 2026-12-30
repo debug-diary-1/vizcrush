@@ -1,7 +1,7 @@
 import { mkdtemp, open as openFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import { blobSource, bufferSource, buildChartFile, ChartFile, httpSource } from "./index.js";
 import { fixture } from "./fixture.js";
 import { fileSource } from "./node.js";

@@ -220,7 +220,7 @@ export function parseFlags(argv, defaults) {
 
 /**
  * Write a results file and format it the way the repository's formatter
- * would, so `oxfmt --check` stays clean without hand edits.
+ * would, so `pnpm format:check` stays clean without hand edits.
  *
  * @param {string} path
  * @param {unknown} results
@@ -228,9 +228,9 @@ export function parseFlags(argv, defaults) {
 export function writeResults(path, results) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, `${JSON.stringify(results, null, 2)}\n`);
-  const oxfmt = join(repositoryRoot, "node_modules/.bin/oxfmt");
-  if (existsSync(oxfmt) && resolve(path).startsWith(repositoryRoot)) {
-    spawnSync(oxfmt, [path], { cwd: repositoryRoot, stdio: "ignore" });
+  const vp = join(repositoryRoot, "node_modules/.bin/vp");
+  if (existsSync(vp) && resolve(path).startsWith(repositoryRoot)) {
+    spawnSync(vp, ["fmt", path], { cwd: repositoryRoot, stdio: "ignore" });
   }
 }
 

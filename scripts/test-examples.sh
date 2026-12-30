@@ -15,7 +15,7 @@ bash scripts/build-examples.sh "$EXAMPLE_BUILD_OUT"
 
 # Examples must run in a fresh clone without an undeclared global command.
 if grep -R --include=package.json -n '"dev": "portless ' examples; then
-  echo "example dev scripts must invoke vite directly"
+  echo "example dev scripts must invoke vp directly"
   exit 1
 fi
 

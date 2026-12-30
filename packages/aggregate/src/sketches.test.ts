@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll } from "vitest";
+import { describe, test, expect, beforeAll } from "vite-plus/test";
 import { loadWasmForParity, parityMode, injectWasmModuleForTesting } from "@vizcrush/core/parity";
 import { DDSketch, KllSketch, HyperLogLog, CountMinSketch } from "./index.js";
 import { createDDSketchImpl } from "./sketch-adapters.js";

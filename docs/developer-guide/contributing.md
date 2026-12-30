@@ -29,7 +29,7 @@ Code-affecting PRs run five CI jobs:
 | ----------------------------- | ----------------------------------------------------------------------------------------- |
 | **Rust Tests**                | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, WASM build with `+simd128` |
 | **Lint + Format + Typecheck** | `pnpm lint` (oxlint `--deny-warnings`), `pnpm format:check` (oxfmt), `pnpm typecheck`     |
-| **TypeScript Build + Test**   | `pnpm turbo build`, `vitest run`                                                          |
+| **TypeScript Build + Test**   | `pnpm turbo build`, `vp test run`                                                         |
 | **Performance Regression**    | Run benchmarks, compare to baseline with 75% threshold                                    |
 | **Security Audit**            | Audit pnpm and Cargo dependencies                                                         |
 
