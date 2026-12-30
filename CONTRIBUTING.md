@@ -70,6 +70,12 @@ The pre-commit hook runs the fast checks — `format:check`, `lint`,
 `check:dependency-policy`, and `docs:inventory:check` — so formatting and
 lint issues are caught before you push.
 
+### Import rules
+
+`detangle.toml` sets which packages may import which. Check it with
+`pnpm check:deps` after `pnpm typecheck`, which builds the `dist/` output that
+packages resolve each other through. CI runs both in the Lint job.
+
 ## Adding a New Algorithm
 
 1. **Rust implementation** in the appropriate crate under `crates/`

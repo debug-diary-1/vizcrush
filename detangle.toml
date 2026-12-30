@@ -1,0 +1,75 @@
+# Import rules for the workspace, checked by `pnpm check:deps` and in CI.
+# Paths are regular expressions matched against repo-relative paths.
+#
+# Packages resolve each other through their built `dist/`, so run
+# `pnpm typecheck` or `pnpm build` first; unbuilt imports count as unresolvable.
+
+[options]
+exclude = ["**/node_modules/**", "**/dist/**", "**/wasm/**"]
+cycles_ignore_type_only = true
+
+# Sees cycles inside a package only. A cycle between packages passes through the
+# gitignored `dist/`, which detangle does not parse
+# (https://github.com/debug-diary-1/detangle/issues/95); the two layering rules
+# below keep those out.
+[[forbidden]]
+name = "no-circular"
+severity = "error"
+comment = "Circular imports make load order matter and defeat tree-shaking."
+to = { circular = true }
+
+[[forbidden]]
+name = "core-imports-no-package"
+severity = "error"
+comment = "@vizcrush/core is the bottom layer: it may not import another workspace package."
+from = { path = '^packages/core/' }
+to = { path = '^packages/', path_not = '^packages/core/' }
+
+# Applies to new packages by default. mcp-server and react are the two that
+# exist to combine the others.
+[[forbidden]]
+name = "packages-import-only-core"
+severity = "error"
+comment = "Only mcp-server and react may combine packages; every other package may import @vizcrush/core alone."
+from = { path = '^packages/(?!core/|mcp-server/|react/)([^/]+)/' }
+to = { path = '^packages/', path_not = ['^packages/$1/', '^packages/core/'] }
+
+[[forbidden]]
+name = "no-package-internals"
+severity = "error"
+comment = "Import another package by name, through its exports, not by a path into its src/."
+from = { path = '^packages/([^/]+)/' }
+to = { path = '^packages/[^/]+/src/', path_not = '^packages/$1/' }
+
+[[forbidden]]
+name = "packages-stay-self-contained"
+severity = "error"
+comment = "Published packages may not import repo-only code."
+from = { path = '^packages/' }
+to = { path = '^(benchmarks|evals|examples|scripts|test)/' }
+
+# bench.js runs in the browser and imports by absolute URL from the campaign's
+# own static server, which no resolver can follow.
+[[forbidden]]
+name = "not-to-unresolvable"
+severity = "error"
+comment = "This import does not resolve to a file or an installed package."
+from = { path_not = '^benchmarks/campaign/site/bench\.js$' }
+to = { could_not_resolve = true }
+
+[[forbidden]]
+name = "no-undeclared-deps"
+severity = "error"
+comment = "The package is imported but not declared in a package.json."
+to = { dependency_types = ["npm-undeclared"] }
+
+[[forbidden]]
+name = "not-to-dev-dep"
+severity = "error"
+comment = "Published code may not import a devDependency at runtime."
+from = { path = '^packages/[^/]+/src/', path_not = '\.test\.tsx?$' }
+
+[forbidden.to]
+dependency_types = ["npm-dev"]
+dependency_types_not = ["npm", "npm-peer", "npm-optional"]
+type_only = false

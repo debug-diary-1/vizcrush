@@ -25,10 +25,12 @@
     "examples:build": "bash scripts/build-examples.sh",
     "docs:preview": "vitepress preview docs",
     "check:example-claims": "node scripts/check-example-claims.mjs",
-    "check:turbo-tasks": "node scripts/check-turbo-tasks.mjs"
+    "check:turbo-tasks": "node scripts/check-turbo-tasks.mjs",
+    "check:deps": "detangle check"
   },
   "devDependencies": {
     "d3-array": "catalog:",
+    "detangle": "catalog:",
     "downsample": "catalog:",
     "fast-check": "catalog:",
     "kdbush": "catalog:",
