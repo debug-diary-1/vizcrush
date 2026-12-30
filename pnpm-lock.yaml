@@ -228,6 +228,9 @@ catalogs:
     d3-array:
       specifier: 3.2.4
       version: 3.2.4
+    detangle:
+      specifier: 0.5.0
+      version: 0.5.0
     downsample:
       specifier: 1.4.0
       version: 1.4.0
@@ -314,6 +317,9 @@ importers:
       d3-array:
         specifier: 'catalog:'
         version: 3.2.4
+      detangle:
+        specifier: 'catalog:'
+        version: 0.5.0
       downsample:
         specifier: 'catalog:'
         version: 1.4.0
@@ -3229,6 +3235,60 @@ packages:
     resolution: {integrity: sha512-0je+qPKHEMohvfRTCEo3CrPG6cAzAYgmzKyxRiYSSDkS6eGJdyVJm7WaYA5ECaAD9wLB2T4EEeymA5aFVcYXCA==}
     engines: {node: '>=6'}
 
+  detangle-darwin-arm64@0.5.0:
+    resolution: {integrity: sha512-Un/hI+yogWgpCBiOAqfaXVP25LDt0hNv7yItxxE51kyi1sZdMoX1MOtZ0lqKmIU/J9OkJA2q525CLWR/ZuiZXQ==}
+    cpu: [arm64]
+    os: [darwin]
+
+  detangle-darwin-x64@0.5.0:
+    resolution: {integrity: sha512-3AuwZSwy8RkxG4ppE7viw0j+93Hy/wFiLjlUqPLoSTncpYxWFoQLJ451PM/yL7CL8i5UuAEzHm7x2RXB2qzzCQ==}
+    cpu: [x64]
+    os: [darwin]
+
+  detangle-linux-arm64-gnu@0.5.0:
+    resolution: {integrity: sha512-aPw37xQ5ijKp863uQwGFXEGcSnlBJwqkaqLjnasqfqJVE1Npu5mqQ98wR3jrrxkBWexF6Klnbyb5NrHYzl0BdA==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  detangle-linux-arm64-musl@0.5.0:
+    resolution: {integrity: sha512-HhYxwltYTEzQ5ZVtR9aSvBusO846qpwgS8If4JRlVwm+svxaPLgrjIJc1pfl/plcivg9sUwBy+jw4ucEqYIfmA==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  detangle-linux-x64-gnu@0.5.0:
+    resolution: {integrity: sha512-Ib5LjRVzRqP+bi7ENwsQ/daAu/kbB2P0wL1rn8uxaRYHl0WYjG7bHbY3HRMxa74HYWbajMG6ad/sc3w+2GQrAA==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  detangle-linux-x64-musl@0.5.0:
+    resolution: {integrity: sha512-N2cnt+nHrH50218RFG5tV72BV9cyzYXw23b7WrAXZsDw+MlTOYGKmQPW6Kg7+41IRZzTAZnkoRRA3osTUlojBA==}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  detangle-windows-arm64@0.5.0:
+    resolution: {integrity: sha512-5pg7cJHVLvR2BDxodYU/Zpp4Hgo2TipcD7y2iX+/TG/MbUHeXUETJV1MPj+9lUao5RCMqbH9RxTglIJljgH+mQ==}
+    cpu: [arm64]
+    os: [win32]
+
+  detangle-windows-x64@0.5.0:
+    resolution: {integrity: sha512-d+AINs6bpn4CUls6WsRYh4UV727153nr2Aurx8mL41NpY2PP4MfDJCNPYGfkDVN6mZZnE2oe4HFhpYFwtgArRQ==}
+    cpu: [x64]
+    os: [win32]
+
+  detangle@0.5.0:
+    resolution: {integrity: sha512-vl+9I4nb7Mc/3fL/60TSOwiPRShMoLeNDoWmG2ew37lwWx0X1kaTDSTXze3ZOvQ6Og032mMKsGJPxI3iFX8lKA==}
+    engines: {node: '>=18'}
+    hasBin: true
+    peerDependencies:
+      eslint: '>=9'
+    peerDependenciesMeta:
+      eslint:
+        optional: true
+
   detect-libc@2.1.2:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
@@ -5753,6 +5813,41 @@ snapshots:
   depd@2.0.0: {}
 
   dequal@2.0.3: {}
+
+  detangle-darwin-arm64@0.5.0:
+    optional: true
+
+  detangle-darwin-x64@0.5.0:
+    optional: true
+
+  detangle-linux-arm64-gnu@0.5.0:
+    optional: true
+
+  detangle-linux-arm64-musl@0.5.0:
+    optional: true
+
+  detangle-linux-x64-gnu@0.5.0:
+    optional: true
+
+  detangle-linux-x64-musl@0.5.0:
+    optional: true
+
+  detangle-windows-arm64@0.5.0:
+    optional: true
+
+  detangle-windows-x64@0.5.0:
+    optional: true
+
+  detangle@0.5.0:
+    optionalDependencies:
+      detangle-darwin-arm64: 0.5.0
+      detangle-darwin-x64: 0.5.0
+      detangle-linux-arm64-gnu: 0.5.0
+      detangle-linux-arm64-musl: 0.5.0
+      detangle-linux-x64-gnu: 0.5.0
+      detangle-linux-x64-musl: 0.5.0
+      detangle-windows-arm64: 0.5.0
+      detangle-windows-x64: 0.5.0
 
   detect-libc@2.1.2: {}
 

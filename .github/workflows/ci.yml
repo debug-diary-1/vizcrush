@@ -137,6 +137,10 @@ jobs:
         run: pnpm check:example-claims
       - name: Typecheck
         run: pnpm typecheck
+      # Runs after Typecheck, which builds the dist/ that packages resolve each
+      # other through.
+      - name: Import rules (detangle)
+        run: pnpm check:deps -f github
 
   typescript:
     name: TypeScript Build + Test
